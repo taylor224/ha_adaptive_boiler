@@ -61,6 +61,7 @@ class House:
         self.resolution, self.step_size = resolution, step
         self.setpoint = 22.0
         self.valve = False
+        self.power = True
         self.actuator = 0.0
         self.minute = 0
         self.t_out = weather.mean
@@ -98,7 +99,9 @@ class House:
         self.sensor += (self.air - self.sensor) * dt / (10 / 60)
         self.reported = self._report()
         before = self.valve
-        if self.reported <= self.setpoint - 0.5 + 1e-6:
+        if not self.power:
+            self.valve = False
+        elif self.reported <= self.setpoint - 0.5 + 1e-6:
             self.valve = True
         elif self.reported >= self.setpoint + 0.5 - 1e-6:
             self.valve = False

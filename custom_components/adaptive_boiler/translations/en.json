@@ -3,24 +3,24 @@
     "step": {
       "user": {
         "title": "Adaptive boiler",
-        "description": "Adjusts the setpoint of a boiler thermostat to hold a constant room temperature. Add one entry per thermostat if rooms have their own.",
+        "description": "Operates a boiler to hold a constant room temperature. Add one entry per thermostat if rooms have their own.",
         "data": {
           "name": "Name",
-          "boiler": "Boiler thermostat",
+          "boiler": "Boiler thermostat or switch",
           "outdoor": "Outdoor temperature",
-          "indoor": "Room temperature sensor (optional)",
+          "indoor": "Room temperature sensor",
           "valve": "Valve state entity (optional)",
           "hysteresis": "Valve switching difference",
           "setpoint_step": "Setpoint step (optional)",
           "min_run": "Minimum valve time"
         },
         "data_description": {
-          "boiler": "Climate entity whose setpoint can be changed",
+          "boiler": "Climate entity whose setpoint can be changed or, if there is none, the switch that turns the boiler on and off",
           "outdoor": "Temperature sensor or weather entity",
-          "indoor": "Leave empty to use the current temperature of the boiler thermostat",
-          "valve": "Leave empty to derive the valve state from setpoint and current temperature",
+          "indoor": "Required with a switch. With a climate entity it can stay empty to use the current temperature of the thermostat",
+          "valve": "Leave empty to derive the valve state from setpoint and current temperature, or from the switch",
           "hysteresis": "The valve opens this far below the setpoint and closes this far above it",
-          "setpoint_step": "Leave empty to use the step reported by the thermostat, or 0.5 if it reports none",
+          "setpoint_step": "Not used with a switch. Leave empty to use the step reported by the thermostat, or 0.5 if it reports none",
           "min_run": "Shortest time between two valve movements"
         }
       }
@@ -28,7 +28,8 @@
     "error": {
       "celsius_only": "Only works with Celsius as the Home Assistant temperature unit",
       "own_entity": "Thermostats created by this integration cannot be used",
-      "already_used": "This thermostat is already used by another entry"
+      "already_used": "This thermostat is already used by another entry",
+      "indoor_required": "A switch needs a room temperature sensor"
     }
   },
   "options": {
@@ -36,21 +37,21 @@
       "init": {
         "title": "Adaptive boiler",
         "data": {
-          "boiler": "Boiler thermostat",
+          "boiler": "Boiler thermostat or switch",
           "outdoor": "Outdoor temperature",
-          "indoor": "Room temperature sensor (optional)",
+          "indoor": "Room temperature sensor",
           "valve": "Valve state entity (optional)",
           "hysteresis": "Valve switching difference",
           "setpoint_step": "Setpoint step (optional)",
           "min_run": "Minimum valve time"
         },
         "data_description": {
-          "boiler": "Climate entity whose setpoint can be changed",
+          "boiler": "Climate entity whose setpoint can be changed or, if there is none, the switch that turns the boiler on and off",
           "outdoor": "Temperature sensor or weather entity",
-          "indoor": "Leave empty to use the current temperature of the boiler thermostat",
-          "valve": "Leave empty to derive the valve state from setpoint and current temperature",
+          "indoor": "Required with a switch. With a climate entity it can stay empty to use the current temperature of the thermostat",
+          "valve": "Leave empty to derive the valve state from setpoint and current temperature, or from the switch",
           "hysteresis": "The valve opens this far below the setpoint and closes this far above it",
-          "setpoint_step": "Leave empty to use the step reported by the thermostat, or 0.5 if it reports none",
+          "setpoint_step": "Not used with a switch. Leave empty to use the step reported by the thermostat, or 0.5 if it reports none",
           "min_run": "Shortest time between two valve movements"
         }
       }
@@ -58,7 +59,8 @@
     "error": {
       "celsius_only": "Only works with Celsius as the Home Assistant temperature unit",
       "own_entity": "Thermostats created by this integration cannot be used",
-      "already_used": "This thermostat is already used by another entry"
+      "already_used": "This thermostat is already used by another entry",
+      "indoor_required": "A switch needs a room temperature sensor"
     }
   },
   "entity": {

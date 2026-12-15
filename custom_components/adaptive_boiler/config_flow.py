@@ -28,6 +28,7 @@ from .const import (
     DEFAULT_HYSTERESIS,
     DEFAULT_MIN_RUN,
     DOMAIN,
+    SWITCH_DOMAINS,
 )
 
 
@@ -48,7 +49,9 @@ TEMPERATURE = {"domain": "sensor", "device_class": "temperature"}
 OPTIONS = vol.Schema(
     {
         vol.Required(CONF_BOILER): selector.EntitySelector(
-            selector.EntitySelectorConfig(filter=[{"domain": "climate"}])
+            selector.EntitySelectorConfig(
+                filter=[{"domain": ["climate", *SWITCH_DOMAINS]}]
+            )
         ),
         vol.Required(CONF_OUTDOOR): selector.EntitySelector(
             selector.EntitySelectorConfig(filter=[TEMPERATURE, {"domain": "weather"}])
@@ -90,6 +93,8 @@ async def _validate(
     registered = er.async_get(hass).async_get(boiler)
     if registered and registered.platform == DOMAIN:
         raise SchemaFlowError("own_entity")
+    if boiler.split(".")[0] in SWITCH_DOMAINS and not user_input.get(CONF_INDOOR):
+        raise SchemaFlowError("indoor_required")
     editing = flow.config_entry if isinstance(flow, SchemaOptionsFlowHandler) else None
     for entry in hass.config_entries.async_entries(DOMAIN):
         if entry is not editing and entry.options.get(CONF_BOILER) == boiler:

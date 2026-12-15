@@ -10,6 +10,8 @@ CONF_HYSTERESIS = "hysteresis"
 CONF_STEP = "setpoint_step"
 CONF_MIN_RUN = "min_run"
 
+SWITCH_DOMAINS = ("switch", "input_boolean")
+
 DEFAULT_HYSTERESIS = 0.5
 DEFAULT_STEP = 0.5
 DEFAULT_MIN_RUN = 15

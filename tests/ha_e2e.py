@@ -26,6 +26,7 @@ from house import NORMAL, House, Weather  # noqa: E402
 
 BOILER = "climate.wall_thermostat"
 ADAPTIVE = "climate.living_room"
+VALVE = "binary_sensor.boiler_door"
 START = 1_790_000_100 // 300 * 300.0
 
 clock = START
@@ -48,7 +49,7 @@ class Problems(logging.Handler):
             self.found.append(f"{record.levelname} {record.name}: {text}")
 
 
-async def make(config_dir, house):
+async def make(config_dir, house, platform="climate"):
     from homeassistant.core import HomeAssistant
 
     hass = HomeAssistant(str(config_dir))
@@ -57,7 +58,7 @@ async def make(config_dir, house):
     hass.data["fake_house"] = house
     config = {
         "homeassistant": {"unit_system": "metric", "time_zone": "Asia/Seoul"},
-        "climate": [{"platform": "fake_boiler"}],
+        platform: [{"platform": "fake_boiler"}],
     }
     assert await bootstrap.async_from_config_dict(config, hass) is hass
     hass.set_state(CoreState.running)
@@ -79,8 +80,9 @@ async def live(hass, house, minutes, watch=None, indoor=None):
         house.tick()
         if house.minute % 10 == 0:
             hass.states.async_set("sensor.outside", str(round(house.t_out, 1)))
-        if indoor and house.minute % 5 == 0:
+        if indoor is not None and house.minute % 5 == 0:
             hass.states.async_set("sensor.room", str(round(house.sensor + indoor, 1)))
+        hass.states.async_set(VALVE, "on" if house.valve else "off")
         hass.data["fake_boiler"].publish()
         await hass.async_block_till_done()
         if clock % 300 == 0:
@@ -99,13 +101,94 @@ async def call(hass, service, **data):
     await hass.async_block_till_done()
 
 
+def prepare():
+    config_dir = Path(tempfile.mkdtemp())
+    shutil.copytree(REPO / "custom_components", config_dir / "custom_components")
+    shutil.copytree(REPO / "tests/fake_boiler", config_dir / "custom_components/fake_boiler")
+    return config_dir
+
+
+async def switch_boiler():
+    """A boiler with a switch and a temperature sensor but no setpoint."""
+    switch, sensor = "switch.boiler", "sensor.room"
+    config_dir = prepare()
+    house = House(NORMAL, Weather(0, 5))
+    house.write(24.0)  # set by hand on the wall, two degrees above the target
+    hass = await make(config_dir, house, "switch")
+    hass.states.async_set(sensor, "21.0", {"device_class": "temperature"})
+    flows = hass.config_entries.flow
+    form = await flows.async_init("adaptive_boiler", context={"source": "user"})
+    answers = {
+        "name": "Living room", "boiler": switch, "outdoor": "sensor.outside",
+        "hysteresis": 0.5, "min_run": 15,
+    }
+    again = await flows.async_configure(form["flow_id"], answers)
+    assert again["errors"] == {"base": "indoor_required"}, again
+    done = await flows.async_configure(form["flow_id"], {**answers, "indoor": sensor, "valve": VALVE})
+    assert done["type"] == "create_entry", done
+    await hass.async_block_till_done()
+    entry = hass.config_entries.async_entries("adaptive_boiler")[0]
+    data = entry.runtime_data
+    assert hass.states.get(ADAPTIVE).attributes["temperature"] == 22.0
+
+    await live(hass, house, 2 * 1440, indoor=0.0)
+    temps = await live(hass, house, 4 * 1440, indoor=0.0)
+    mae = sum(abs(t - 22) for t in temps) / len(temps)
+    calls = len(hass.data["fake_boiler"].calls)
+    print(f"switch: mean deviation {mae:.2f}, {calls / 6:.0f} switchings a day")
+    assert mae < 0.35 and data.engine.fits > 10
+
+    await call(hass, "set_preset_mode", preset_mode="basic")
+    temps = await live(hass, house, 1440, indoor=0.0)
+    assert 20.5 < min(temps[300:]) and max(temps[300:]) < 24.5
+    await call(hass, "set_preset_mode", preset_mode="smart")
+
+    # Off means off, also when Home Assistant stops.
+    await call(hass, "turn_off")
+    assert not house.power
+    await live(hass, house, 120, indoor=0.0)
+    assert not house.power and hass.states.get(ADAPTIVE).state == "off"
+    await call(hass, "turn_on")
+    await live(hass, house, 1440, indoor=0.0)
+
+    # Without a temperature the boiler's own thermostat takes over.
+    house.write(19.0)  # wall setpoint too low: switched on, valve still closed
+    await call(hass, "set_temperature", temperature=24)
+    await live(hass, house, 30, indoor=0.0)
+    assert house.power and not house.valve and not data.valve
+    hass.states.async_set(sensor, "unavailable")
+    await live(hass, house, 5)
+    assert house.power  # a short outage changes nothing
+    house.write(24.0)
+    await call(hass, "set_temperature", temperature=20)
+    await live(hass, house, 60, indoor=0.0)
+    assert not house.power
+    hass.states.async_set(sensor, "unavailable")
+    await live(hass, house, 10)
+    assert not house.power  # a short outage changes nothing
+    await live(hass, house, 10)
+    assert house.power
+    temps = await live(hass, house, 1440)
+    print(f"switch, sensor gone: {min(temps[600:]):.1f} to {max(temps):.1f}")
+    assert house.power and min(temps[600:]) > 22.5 and max(temps) < 26
+    await call(hass, "set_temperature", temperature=22)
+    await live(hass, house, 2 * 1440, indoor=0.0)
+    temps = await live(hass, house, 1440, indoor=0.0)
+    assert sum(abs(t - 22) for t in temps) / len(temps) < 0.4
+
+    house.power = False
+    hass.data["fake_boiler"].publish()
+    await hass.async_stop(force=True)
+    assert house.power  # handed back to the boiler's thermostat
+    print("switch boiler ok")
+
+
 async def main():
     global clock
     problems = Problems()
     logging.getLogger().addHandler(problems)
-    config_dir = Path(tempfile.mkdtemp())
-    shutil.copytree(REPO / "custom_components", config_dir / "custom_components")
-    shutil.copytree(REPO / "tests/fake_boiler", config_dir / "custom_components/fake_boiler")
+    await switch_boiler()
+    config_dir = prepare()
 
     house = House(NORMAL, Weather(0, 5))
     house.write(22.0)

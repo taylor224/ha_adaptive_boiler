@@ -15,7 +15,6 @@ from homeassistant.components.climate import (
     ATTR_MAX_TEMP,
     ATTR_MIN_TEMP,
     ATTR_TARGET_TEMP_STEP,
-    DOMAIN as CLIMATE_DOMAIN,
     SERVICE_SET_HVAC_MODE,
     SERVICE_SET_TEMPERATURE,
     HVACMode,
@@ -24,6 +23,8 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import (
     ATTR_ENTITY_ID,
     ATTR_TEMPERATURE,
+    SERVICE_TURN_OFF,
+    SERVICE_TURN_ON,
     STATE_OFF,
     STATE_ON,
     STATE_OPEN,
@@ -53,6 +54,7 @@ from .const import (
     DEFAULT_TARGET,
     DOMAIN,
     PRESET_SMART,
+    SWITCH_DOMAINS,
 )
 from .controller import SAFETY_BAND, Engine, thermostat_valve, wanted_setpoint
 from .model import SLOT_MIN, SLOT_SEC, SLOTS_PER_DAY, Sample, ThermalModel, fit
@@ -63,6 +65,10 @@ LEARN_EVERY = 6 * 60 // SLOT_MIN  # slots
 SAVE_EVERY = 60 // SLOT_MIN  # slots
 RESEND_SEC = 60  # time the boiler gets to report a new setpoint
 STALE_SEC = 3 * 3600  # an indoor sensor silent for this long is not trusted
+# With a switch there is no second thermometer to fall back to, and a coarse
+# sensor may really show the same value for hours.
+STALE_SWITCH_SEC = 12 * 3600
+BLIND_SEC = 15 * 60  # time without any temperature before the switch goes on
 OFFSET_K = SLOT_MIN / (24 * 60)  # sensor offset follows over about a day
 
 type BoilerConfigEntry = ConfigEntry[BoilerCoordinator]
@@ -78,7 +84,11 @@ def _number(value: Any) -> float | None:
 
 
 class BoilerCoordinator:
-    """Reads the sensors, runs the engine and writes the boiler setpoint."""
+    """Reads the sensors, runs the engine and operates the boiler.
+
+    The boiler is either a thermostat, whose setpoint is moved to open and
+    close the valve, or a switch, which is turned on and off.
+    """
 
     def __init__(self, hass: HomeAssistant, entry: BoilerConfigEntry) -> None:
         """Set up from the config entry."""
@@ -86,6 +96,7 @@ class BoilerCoordinator:
         self.hass = hass
         self.entry = entry
         self.boiler: str = options[CONF_BOILER]
+        self.is_switch = self.boiler.split(".")[0] in SWITCH_DOMAINS
         self.outdoor: str = options[CONF_OUTDOOR]
         self.indoor: str | None = options.get(CONF_INDOOR)
         self.valve_sensor: str | None = options.get(CONF_VALVE)
@@ -96,7 +107,8 @@ class BoilerCoordinator:
 
         self.target: float | None = None
         self.preset = PRESET_SMART
-        self.switched_off = False  # only for boilers without an "off" mode
+        # Only for switches and for thermostats without an "off" mode.
+        self.switched_off = False
         self.offset = 0.0  # boiler thermostat minus indoor sensor
         self.offset_known = False
         self.t_out: float | None = None
@@ -108,6 +120,7 @@ class BoilerCoordinator:
         self._since: float | None = None  # last time the valve was accounted for
         self._slot_start: float | None = None
         self._sent: tuple[float, float] | None = None  # setpoint, time
+        self._room_seen = dt_util.utcnow().timestamp()
         self._learning = False
         self._stopped = False
         self._listeners: set[Callable[[], None]] = set()
@@ -210,6 +223,8 @@ class BoilerCoordinator:
     @property
     def is_on(self) -> bool:
         """Return whether heating is switched on."""
+        if self.is_switch:
+            return not self.switched_off
         boiler = self._state(self.boiler)
         return not self.switched_off and not (boiler and boiler.state == STATE_OFF)
 
@@ -227,6 +242,10 @@ class BoilerCoordinator:
 
     async def async_set_on(self, on: bool) -> None:
         """Switch heating on or off."""
+        if self.is_switch:
+            self.switched_off = not on
+            await self._async_settings_changed()
+            return
         boiler = self._state(self.boiler)
         modes = boiler.attributes.get(ATTR_HVAC_MODES, []) if boiler else []
         self.switched_off = not on and HVACMode.OFF not in modes
@@ -258,6 +277,8 @@ class BoilerCoordinator:
     @property
     def boiler_temperature(self) -> float | None:
         """Return the temperature the boiler thermostat acts on."""
+        if self.is_switch:
+            return None
         state = self._state(self.boiler)
         return _number(state.attributes.get(ATTR_CURRENT_TEMPERATURE)) if state else None
 
@@ -274,7 +295,8 @@ class BoilerCoordinator:
         if state is None:
             return None
         age = dt_util.utcnow().timestamp() - state.last_reported.timestamp()
-        return _number(state.state) if age < STALE_SEC else None
+        limit = STALE_SWITCH_SEC if self.is_switch else STALE_SEC
+        return _number(state.state) if age < limit else None
 
     def _read_outdoor(self) -> None:
         """Update the outdoor temperature; keep the last one if it is gone."""
@@ -301,6 +323,9 @@ class BoilerCoordinator:
             self.valve = sensor.state in (STATE_ON, STATE_OPEN)
             return
         if (boiler := self._state(self.boiler)) is None:
+            return
+        if self.is_switch:
+            self.valve = boiler.state == STATE_ON
             return
         setpoint = _number(boiler.attributes.get(ATTR_TEMPERATURE))
         measured = self.boiler_temperature
@@ -416,6 +441,9 @@ class BoilerCoordinator:
     async def _async_write_setpoint(self) -> None:
         """Send the setpoint if the boiler does not have it yet."""
         boiler = self._state(self.boiler)
+        if self.is_switch:
+            await self._async_write_switch(boiler)
+            return
         if boiler is None or boiler.state == STATE_OFF:
             return
         if (value := self._wanted_setpoint(boiler)) is None:
@@ -429,12 +457,48 @@ class BoilerCoordinator:
         self._sent = (value, now)
         await self._async_call(SERVICE_SET_TEMPERATURE, ATTR_TEMPERATURE, value)
 
-    async def _async_call(self, service: str, key: str, value: Any) -> None:
+    def _wanted_switch(self, is_on: bool) -> bool:
+        """Return the state the boiler switch should have now."""
+        if self.target is None:
+            self.target = DEFAULT_TARGET
+        now = dt_util.utcnow().timestamp()
+        room = self.room_temperature
+        if room is not None:
+            self._room_seen = now
+        if self.switched_off:
+            return False
+        if self._stopped:
+            return True  # the boiler's own thermostat takes over
+        if room is None:
+            # Better warm up to the boiler's own limit than freeze.
+            return is_on or now - self._room_seen >= BLIND_SEC
+        if not self._smart or self.engine.t_est is None:
+            return thermostat_valve(room, self.target, self.hysteresis, is_on)
+        if abs(room - self.target) > SAFETY_BAND:
+            return room < self.target
+        return self.engine.valve
+
+    async def _async_write_switch(self, boiler: State | None) -> None:
+        """Turn the boiler switch on or off if it is not yet."""
+        if boiler is None:
+            return
+        is_on = boiler.state == STATE_ON
+        if (wanted := self._wanted_switch(is_on)) == is_on:
+            return
+        now = dt_util.utcnow().timestamp()
+        if self._sent and self._sent[0] == wanted and now - self._sent[1] < RESEND_SEC:
+            return
+        self._sent = (wanted, now)
+        await self._async_call(SERVICE_TURN_ON if wanted else SERVICE_TURN_OFF)
+
+    async def _async_call(
+        self, service: str, key: str | None = None, value: Any = None
+    ) -> None:
         try:
             await self.hass.services.async_call(
-                CLIMATE_DOMAIN,
+                self.boiler.split(".")[0],
                 service,
-                {ATTR_ENTITY_ID: self.boiler, key: value},
+                {ATTR_ENTITY_ID: self.boiler, **({key: value} if key else {})},
                 blocking=True,
             )
         except HomeAssistantError as err:
