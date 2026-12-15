@@ -1,0 +1,308 @@
+"""Thermal model of the house and the code that learns it.
+
+No Home Assistant imports, so it can be tested on its own.
+
+The model describes a floor-heated room with three states:
+
+    floor heat  dH/dt = (valve(t - delay) - H) / lag
+    room        dT/dt = loss * (T_out - T) + gain * H + mass * (M - T) + bias
+    walls       dM/dt = (T - M) / mass_lag
+
+``loss`` covers insulation and draughts, ``gain`` is how strongly a fully
+heated floor warms the room, ``mass`` is how strongly walls, floor and
+furniture pull the room back to its recent average, ``bias`` is the average of
+sun, people and appliances. ``delay`` and ``lag`` describe how late the floor
+reacts to the valve.
+"""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+from math import exp, log
+
+import numpy as np
+
+SLOT_MIN = 5
+SLOT_SEC = SLOT_MIN * 60
+SLOTS_PER_DAY = 24 * 60 // SLOT_MIN
+DT = SLOT_MIN / 60  # hours
+
+HISTORY_SLOTS = 21 * SLOTS_PER_DAY
+MAX_FILL = 6  # longest gap, in slots, that is interpolated
+
+WINDOW = 48  # slots simulated per learning window (4 h)
+STRIDE = 12  # slots between window starts
+POINTS = 3  # slots between compared temperatures
+WARMUP = 36  # slots after a gap during which the floor state is a guess
+MIN_WINDOWS = 8
+MIN_HEATED_H = 3.0  # hours of open valve needed to learn anything about it
+HALF_LIFE_DAYS = 7.0
+MAX_DELAY = 8  # slots
+
+
+@dataclass(frozen=True)
+class ThermalModel:
+    """Model parameters; rates are per hour, lags in hours, delay in slots."""
+
+    loss: float = 0.08
+    gain: float = 7.0
+    mass: float = 1.2
+    lag: float = 2.0
+    mass_lag: float = 3.0
+    bias: float = 0.1
+    delay: int = 2
+
+    def rate(self, t_in, t_out, heat, walls):
+        """Return the room temperature change in °C/h (also for arrays)."""
+        return (
+            self.loss * (t_out - t_in)
+            + self.gain * heat
+            + self.mass * (walls - t_in)
+            + self.bias
+        )
+
+    def steady_duty(self, target: float, t_out: float, extra: float = 0.0) -> float:
+        """Return the share of time the valve must be open to hold target."""
+        need = -(self.loss * (t_out - target) + self.bias + extra)
+        return min(1.0, max(0.0, need / self.gain))
+
+    @property
+    def heat_k(self) -> float:
+        """Return the share of the floor lag passed in one slot."""
+        return 1 - exp(-DT / self.lag)
+
+    @property
+    def mass_k(self) -> float:
+        """Return the share of the wall lag passed in one slot."""
+        return 1 - exp(-DT / self.mass_lag)
+
+    def as_dict(self) -> dict[str, float]:
+        """Return a JSON-serialisable copy."""
+        return asdict(self)
+
+
+# Parameters fitted on a log scale (so they stay positive) and then the bias,
+# with the spread each may show around the defaults before the data has to
+# argue for it, and hard limits.
+LOGS = ("loss", "gain", "mass", "lag", "mass_lag")
+SPREAD = np.array([0.6, 0.6, 0.6, 0.4, 0.4, 0.3])
+LOW = np.array([*np.log([0.003, 0.3, 0.05, 0.3, 1.0]), -2.0])
+HIGH = np.array([*np.log([0.8, 60.0, 5.0, 8.0, 12.0]), 2.0])
+
+
+def _pack(model: ThermalModel) -> np.ndarray:
+    return np.array([*(log(getattr(model, n)) for n in LOGS), model.bias])
+
+
+def _unpack(values: np.ndarray, delay: int) -> ThermalModel:
+    numbers = dict(zip(LOGS, np.exp(values[:5]).tolist(), strict=True))
+    return ThermalModel(**numbers, bias=float(values[5]), delay=delay)
+
+
+@dataclass(frozen=True)
+class Sample:
+    """One five-minute slot: temperatures at its end, valve share during it."""
+
+    slot: int
+    t_in: float
+    t_out: float
+    valve: float
+
+
+@dataclass(frozen=True)
+class FitResult:
+    """Outcome of one learning run."""
+
+    model: ThermalModel
+    accepted: bool
+    windows: int
+    error: float | None = None  # typical 3 h prediction error of `model`
+
+
+def split_segments(samples: list[Sample]) -> list[np.ndarray]:
+    """Return gap-free [slot, t_in, t_out, valve] arrays; fill short gaps."""
+    if not samples:
+        return []
+    data = np.array([(s.slot, s.t_in, s.t_out, s.valve) for s in samples], float)
+    cuts = np.flatnonzero(np.diff(data[:, 0]) > MAX_FILL) + 1
+    out = []
+    for part in np.split(data, cuts):
+        slots = np.arange(part[0, 0], part[-1, 0] + 1)
+        columns = [np.interp(slots, part[:, 0], part[:, i]) for i in (1, 2, 3)]
+        out.append(np.column_stack([slots, *columns]))
+    return out
+
+
+def floor_heat(valve: np.ndarray, model: ThermalModel) -> np.ndarray:
+    """Return the floor heat at the end of every slot."""
+    k, delay = model.heat_k, model.delay
+    # The floor before the recording is unknown: assume typical use.
+    start = heat = float(valve[:SLOTS_PER_DAY].mean())
+    source = np.concatenate([np.full(delay, start), valve])[: len(valve)].tolist()
+    out = [heat]
+    for u in source[1:]:
+        heat += k * (u - heat)
+        out.append(heat)
+    return np.array(out)
+
+
+def wall_temperature(t_in: np.ndarray, model: ThermalModel) -> np.ndarray:
+    """Return the wall temperature at the end of every slot."""
+    k = model.mass_k
+    walls = float(t_in[:WARMUP].mean())
+    out = []
+    for t in t_in.tolist():
+        out.append(walls)
+        walls += k * (t - walls)
+    return np.array(out)
+
+
+def _noise(resolution: float) -> tuple[np.ndarray, np.ndarray]:
+    """Return the whitening matrix and covariance of a window's deviations.
+
+    Even a perfect model misses: the first temperature is rounded, and sun,
+    wind and people change the drift during the window. Describing that keeps
+    the fit from explaining it with wrong parameters.
+    """
+    h = np.arange(1, WINDOW // POINTS + 1) * POINTS * DT
+    early, late = np.minimum.outer(h, h), np.maximum.outer(h, h)
+    read = 0.03**2 + resolution**2 / 12
+    cov = (
+        read * np.eye(len(h))
+        + read
+        + 0.15**2 * np.outer(h, h)  # unexplained drift at the start
+        + 0.10**2 * early  # short events
+        + 0.15**2 * early**2 * (3 * late - early) / 6  # drift that changes
+    )
+    return np.linalg.inv(np.linalg.cholesky(cov)), cov
+
+
+class _Windows:
+    """The history cut into simulation windows."""
+
+    def __init__(self, samples: list[Sample]) -> None:
+        self.segments = split_segments(samples)
+        starts, ages = [], []
+        newest = samples[-1].slot if samples else 0
+        for n, seg in enumerate(self.segments):
+            for i in range(WARMUP, len(seg) - WINDOW, STRIDE):
+                starts.append((n, i))
+                ages.append((newest - seg[i, 0]) / SLOTS_PER_DAY)
+        self.starts = starts
+        self.ages = np.array(ages)
+        if not starts:
+            return
+        steps = np.arange(WINDOW + 1)
+        offsets = np.cumsum([0] + [len(s) for s in self.segments])
+        self.index = np.array([offsets[n] + i for n, i in starts])[:, None] + steps
+        joined = np.concatenate(self.segments)
+        self.t_in = joined[:, 1][self.index]
+        self.t_out = joined[:, 2][self.index]
+        changes = np.abs(np.diff(joined[:, 1]))
+        changes = changes[changes > 1e-3]
+        self.resolution = float(changes.min()) if len(changes) else 0.1
+        # A rounded start temperature is improved with its neighbours.
+        before = joined[:, 1][self.index[:, :1] - np.arange(3)]
+        self.start = before.mean(axis=1)
+
+    def misses(self, model: ThermalModel) -> np.ndarray:
+        """Return measured minus simulated temperatures per window."""
+        heat = np.concatenate([floor_heat(s[:, 3], model) for s in self.segments])
+        walls = np.concatenate([wall_temperature(s[:, 1], model) for s in self.segments])
+        heat, m = heat[self.index], walls[self.index[:, 0]]
+        t, k = self.start.copy(), model.mass_k
+        out = []
+        for i in range(WINDOW):
+            change = DT * model.rate(t, self.t_out[:, i], heat[:, i], m)
+            m = m + k * (t - m)
+            t = t + change
+            if (i + 1) % POINTS == 0:
+                out.append(self.t_in[:, i + 1] - t)
+        return np.column_stack(out)
+
+
+def _score(windows: _Windows, model: ThermalModel, white: np.ndarray) -> np.ndarray:
+    """Return the squared, whitened miss of every window."""
+    return ((windows.misses(model) @ white.T) ** 2).sum(axis=1)
+
+
+def _robust(score: np.ndarray, points: int) -> np.ndarray:
+    """Return weights that mute windows with events such as airing."""
+    limit = 2.0 * max(points, float(np.median(score)))
+    return np.minimum(1.0, limit / np.maximum(score, 1e-9))
+
+
+def fit(samples: list[Sample], current: ThermalModel) -> FitResult:
+    """Learn a model from the history.
+
+    Simulates four-hour windows and adjusts the parameters until the simulated
+    temperatures match the measured ones (Gauss-Newton). The defaults act as a
+    weak prior that fades as data comes in. Without enough heating in the
+    history, as in summer, the current model is kept.
+    """
+    windows = _Windows(samples)
+    count = len(windows.starts)
+    heated = sum(s.valve for s in samples) * DT
+    if count < MIN_WINDOWS or heated < MIN_HEATED_H:
+        return FitResult(current, False, count)
+    white, _ = _noise(windows.resolution)
+    points = len(white)
+    # Windows overlap, so each one counts only for its new part.
+    trust = 0.5 ** (windows.ages / HALF_LIFE_DAYS) * STRIDE / WINDOW
+    prior = ThermalModel()
+    centre = _pack(prior)
+
+    def total(values: np.ndarray, delay: int) -> float:
+        score = _score(windows, _unpack(values, delay), white)
+        limit = 2.0 * points
+        robust = np.where(score < limit, score, 2 * np.sqrt(score * limit) - limit)
+        held = (((values - centre) / SPREAD) ** 2).sum()
+        return float((trust * robust).sum() + held + ((delay - prior.delay) / 2) ** 2)
+
+    def descend(values: np.ndarray, delay: int, rounds: int) -> tuple[float, np.ndarray]:
+        cost, damping = total(values, delay), 1e-2
+        for _ in range(rounds):
+            miss = windows.misses(_unpack(values, delay)) @ white.T
+            slopes = []
+            for j in range(len(values)):
+                moved = values.copy()
+                moved[j] += 1e-3
+                slopes.append(
+                    (windows.misses(_unpack(moved, delay)) @ white.T - miss) / 1e-3
+                )
+            jac = np.stack(slopes, axis=-1)
+            weight = trust * _robust((miss**2).sum(axis=1), points)
+            normal = np.einsum("w,wpi,wpj->ij", weight, jac, jac)
+            normal += np.diag(1 / SPREAD**2)
+            slope = np.einsum("w,wpi,wp->i", weight, jac, miss)
+            slope += (values - centre) / SPREAD**2
+            improved = False
+            for _ in range(5):
+                move = np.linalg.solve(
+                    normal + damping * np.diag(np.diag(normal)), -slope
+                )
+                trial = np.clip(values + np.clip(move, -0.7, 0.7), LOW, HIGH)
+                trial_cost = total(trial, delay)
+                if trial_cost < cost:
+                    improved = cost - trial_cost > 1e-3 * cost
+                    values, cost, damping = trial, trial_cost, damping / 4
+                    break
+                damping *= 8
+            if not improved:
+                break
+        return cost, values
+
+    best_delay = current.delay
+    best_cost, best = descend(np.clip(_pack(current), LOW, HIGH), best_delay, 12)
+    for direction in (1, -1):  # walk while a neighbouring delay fits better
+        while 0 <= best_delay + direction <= MAX_DELAY:
+            cost, values = descend(best, best_delay + direction, 4)
+            if cost >= best_cost:
+                break
+            best_cost, best, best_delay = cost, values, best_delay + direction
+
+    model = _unpack(best, best_delay)
+    three_hours = 3 * 60 // SLOT_MIN // POINTS - 1
+    recent = windows.ages <= 4
+    error = float(np.median(np.abs(windows.misses(model)[recent, three_hours])))
+    return FitResult(model, bool(np.isfinite(best).all()), count, error)

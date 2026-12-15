@@ -1,0 +1,21 @@
+{
+  "domain": "adaptive_boiler",
+  "name": "Adaptive Boiler",
+  "after_dependencies": [
+    "climate",
+    "sensor",
+    "weather"
+  ],
+  "codeowners": [
+    "@taylor224"
+  ],
+  "config_flow": true,
+  "documentation": "https://github.com/taylor224/ha_adaptive_boiler",
+  "integration_type": "service",
+  "iot_class": "calculated",
+  "issue_tracker": "https://github.com/taylor224/ha_adaptive_boiler/issues",
+  "requirements": [
+    "numpy"
+  ],
+  "version": "1.0.0"
+}

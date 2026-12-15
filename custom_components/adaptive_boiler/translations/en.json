@@ -1,0 +1,101 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Adaptive boiler",
+        "description": "Adjusts the setpoint of a boiler thermostat to hold a constant room temperature. Add one entry per thermostat if rooms have their own.",
+        "data": {
+          "name": "Name",
+          "boiler": "Boiler thermostat",
+          "outdoor": "Outdoor temperature",
+          "indoor": "Room temperature sensor (optional)",
+          "valve": "Valve state entity (optional)",
+          "hysteresis": "Valve switching difference",
+          "setpoint_step": "Setpoint step (optional)",
+          "min_run": "Minimum valve time"
+        },
+        "data_description": {
+          "boiler": "Climate entity whose setpoint can be changed",
+          "outdoor": "Temperature sensor or weather entity",
+          "indoor": "Leave empty to use the current temperature of the boiler thermostat",
+          "valve": "Leave empty to derive the valve state from setpoint and current temperature",
+          "hysteresis": "The valve opens this far below the setpoint and closes this far above it",
+          "setpoint_step": "Leave empty to use the step reported by the thermostat, or 0.5 if it reports none",
+          "min_run": "Shortest time between two valve movements"
+        }
+      }
+    },
+    "error": {
+      "celsius_only": "Only works with Celsius as the Home Assistant temperature unit",
+      "own_entity": "Thermostats created by this integration cannot be used",
+      "already_used": "This thermostat is already used by another entry"
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Adaptive boiler",
+        "data": {
+          "boiler": "Boiler thermostat",
+          "outdoor": "Outdoor temperature",
+          "indoor": "Room temperature sensor (optional)",
+          "valve": "Valve state entity (optional)",
+          "hysteresis": "Valve switching difference",
+          "setpoint_step": "Setpoint step (optional)",
+          "min_run": "Minimum valve time"
+        },
+        "data_description": {
+          "boiler": "Climate entity whose setpoint can be changed",
+          "outdoor": "Temperature sensor or weather entity",
+          "indoor": "Leave empty to use the current temperature of the boiler thermostat",
+          "valve": "Leave empty to derive the valve state from setpoint and current temperature",
+          "hysteresis": "The valve opens this far below the setpoint and closes this far above it",
+          "setpoint_step": "Leave empty to use the step reported by the thermostat, or 0.5 if it reports none",
+          "min_run": "Shortest time between two valve movements"
+        }
+      }
+    },
+    "error": {
+      "celsius_only": "Only works with Celsius as the Home Assistant temperature unit",
+      "own_entity": "Thermostats created by this integration cannot be used",
+      "already_used": "This thermostat is already used by another entry"
+    }
+  },
+  "entity": {
+    "climate": {
+      "boiler": {
+        "state_attributes": {
+          "preset_mode": {
+            "state": {
+              "smart": "Learned control",
+              "basic": "Plain thermostat"
+            }
+          }
+        }
+      }
+    },
+    "sensor": {
+      "forecast": {
+        "name": "Expected temperature in 1 hour"
+      },
+      "deviation": {
+        "name": "Average deviation 24 hours"
+      },
+      "open_share": {
+        "name": "Valve open share 24 hours"
+      },
+      "needed_share": {
+        "name": "Needed valve open share"
+      },
+      "prediction_error": {
+        "name": "Prediction error 3 hours"
+      },
+      "floor_lag": {
+        "name": "Floor heating response time"
+      },
+      "last_learned": {
+        "name": "Last learned"
+      }
+    }
+  }
+}

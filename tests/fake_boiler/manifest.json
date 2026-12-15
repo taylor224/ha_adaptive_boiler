@@ -1,0 +1,8 @@
+{
+  "domain": "fake_boiler",
+  "name": "Fake Boiler",
+  "codeowners": [],
+  "iot_class": "calculated",
+  "requirements": [],
+  "version": "0.0.1"
+}

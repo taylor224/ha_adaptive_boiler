@@ -1,0 +1,101 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "보일러 자동 조절",
+        "description": "보일러 컨트롤러의 설정온도를 자동으로 조절해 실내 온도를 일정하게 유지합니다. 방마다 컨트롤러가 따로 있으면 컨트롤러별로 추가해야 합니다.",
+        "data": {
+          "name": "이름",
+          "boiler": "보일러 컨트롤러",
+          "outdoor": "외부 온도",
+          "indoor": "실내 온도 센서(선택)",
+          "valve": "밸브 상태 엔티티(선택)",
+          "hysteresis": "밸브 동작 온도 차",
+          "setpoint_step": "설정온도 단위(선택)",
+          "min_run": "밸브 최소 유지 시간"
+        },
+        "data_description": {
+          "boiler": "설정온도를 바꿀 수 있는 climate 엔티티",
+          "outdoor": "온도 센서 또는 날씨 엔티티",
+          "indoor": "비워 두면 보일러 컨트롤러의 현재온도를 사용합니다",
+          "valve": "비워 두면 설정온도와 현재온도의 차이로 밸브 상태를 계산합니다",
+          "hysteresis": "현재온도가 설정온도보다 이만큼 낮으면 밸브가 열리고, 이만큼 높으면 닫힙니다",
+          "setpoint_step": "비워 두면 컨트롤러가 알려 주는 단위를 사용하고, 그 값도 없으면 0.5도를 사용합니다",
+          "min_run": "밸브를 열거나 닫은 뒤 다시 움직이기까지의 최소 시간"
+        }
+      }
+    },
+    "error": {
+      "celsius_only": "Home Assistant의 온도 단위가 섭씨일 때만 사용할 수 있습니다",
+      "own_entity": "이 통합이 만든 온도조절기는 선택할 수 없습니다",
+      "already_used": "이미 다른 항목에서 사용 중인 보일러 컨트롤러입니다"
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "보일러 자동 조절",
+        "data": {
+          "boiler": "보일러 컨트롤러",
+          "outdoor": "외부 온도",
+          "indoor": "실내 온도 센서(선택)",
+          "valve": "밸브 상태 엔티티(선택)",
+          "hysteresis": "밸브 동작 온도 차",
+          "setpoint_step": "설정온도 단위(선택)",
+          "min_run": "밸브 최소 유지 시간"
+        },
+        "data_description": {
+          "boiler": "설정온도를 바꿀 수 있는 climate 엔티티",
+          "outdoor": "온도 센서 또는 날씨 엔티티",
+          "indoor": "비워 두면 보일러 컨트롤러의 현재온도를 사용합니다",
+          "valve": "비워 두면 설정온도와 현재온도의 차이로 밸브 상태를 계산합니다",
+          "hysteresis": "현재온도가 설정온도보다 이만큼 낮으면 밸브가 열리고, 이만큼 높으면 닫힙니다",
+          "setpoint_step": "비워 두면 컨트롤러가 알려 주는 단위를 사용하고, 그 값도 없으면 0.5도를 사용합니다",
+          "min_run": "밸브를 열거나 닫은 뒤 다시 움직이기까지의 최소 시간"
+        }
+      }
+    },
+    "error": {
+      "celsius_only": "Home Assistant의 온도 단위가 섭씨일 때만 사용할 수 있습니다",
+      "own_entity": "이 통합이 만든 온도조절기는 선택할 수 없습니다",
+      "already_used": "이미 다른 항목에서 사용 중인 보일러 컨트롤러입니다"
+    }
+  },
+  "entity": {
+    "climate": {
+      "boiler": {
+        "state_attributes": {
+          "preset_mode": {
+            "state": {
+              "smart": "학습 제어",
+              "basic": "기본 온도조절"
+            }
+          }
+        }
+      }
+    },
+    "sensor": {
+      "forecast": {
+        "name": "1시간 뒤 예상 온도"
+      },
+      "deviation": {
+        "name": "24시간 평균 편차"
+      },
+      "open_share": {
+        "name": "24시간 밸브 열림 비율"
+      },
+      "needed_share": {
+        "name": "필요한 밸브 열림 비율"
+      },
+      "prediction_error": {
+        "name": "3시간 예측 오차"
+      },
+      "floor_lag": {
+        "name": "바닥 난방 반응 시간"
+      },
+      "last_learned": {
+        "name": "마지막 학습"
+      }
+    }
+  }
+}

@@ -1,0 +1,441 @@
+"""Connects the control engine to Home Assistant."""
+
+from __future__ import annotations
+
+from collections import deque
+from collections.abc import Callable
+from datetime import datetime
+import logging
+from typing import Any
+
+from homeassistant.components.climate import (
+    ATTR_CURRENT_TEMPERATURE,
+    ATTR_HVAC_MODE,
+    ATTR_HVAC_MODES,
+    ATTR_MAX_TEMP,
+    ATTR_MIN_TEMP,
+    ATTR_TARGET_TEMP_STEP,
+    DOMAIN as CLIMATE_DOMAIN,
+    SERVICE_SET_HVAC_MODE,
+    SERVICE_SET_TEMPERATURE,
+    HVACMode,
+)
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import (
+    ATTR_ENTITY_ID,
+    ATTR_TEMPERATURE,
+    STATE_OFF,
+    STATE_ON,
+    STATE_OPEN,
+    STATE_UNAVAILABLE,
+    STATE_UNKNOWN,
+)
+from homeassistant.core import Event, HassJob, HomeAssistant, State, callback
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.event import (
+    async_track_state_change_event,
+    async_track_utc_time_change,
+)
+from homeassistant.helpers.storage import Store
+from homeassistant.util import dt as dt_util
+
+from .const import (
+    CONF_BOILER,
+    CONF_HYSTERESIS,
+    CONF_INDOOR,
+    CONF_MIN_RUN,
+    CONF_OUTDOOR,
+    CONF_STEP,
+    CONF_VALVE,
+    DEFAULT_HYSTERESIS,
+    DEFAULT_MIN_RUN,
+    DEFAULT_STEP,
+    DEFAULT_TARGET,
+    DOMAIN,
+    PRESET_SMART,
+)
+from .controller import SAFETY_BAND, Engine, thermostat_valve, wanted_setpoint
+from .model import SLOT_MIN, SLOT_SEC, SLOTS_PER_DAY, Sample, ThermalModel, fit
+
+_LOGGER = logging.getLogger(__name__)
+
+LEARN_EVERY = 6 * 60 // SLOT_MIN  # slots
+SAVE_EVERY = 60 // SLOT_MIN  # slots
+RESEND_SEC = 60  # time the boiler gets to report a new setpoint
+STALE_SEC = 3 * 3600  # an indoor sensor silent for this long is not trusted
+OFFSET_K = SLOT_MIN / (24 * 60)  # sensor offset follows over about a day
+
+type BoilerConfigEntry = ConfigEntry[BoilerCoordinator]
+
+
+def _number(value: Any) -> float | None:
+    """Return a finite number or None."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if -100 < number < 200 else None
+
+
+class BoilerCoordinator:
+    """Reads the sensors, runs the engine and writes the boiler setpoint."""
+
+    def __init__(self, hass: HomeAssistant, entry: BoilerConfigEntry) -> None:
+        """Set up from the config entry."""
+        options = entry.options
+        self.hass = hass
+        self.entry = entry
+        self.boiler: str = options[CONF_BOILER]
+        self.outdoor: str = options[CONF_OUTDOOR]
+        self.indoor: str | None = options.get(CONF_INDOOR)
+        self.valve_sensor: str | None = options.get(CONF_VALVE)
+        self.hysteresis = float(options.get(CONF_HYSTERESIS, DEFAULT_HYSTERESIS))
+        self.forced_step = _number(options.get(CONF_STEP))
+        min_run = float(options.get(CONF_MIN_RUN, DEFAULT_MIN_RUN))
+        self.engine = Engine(min_run=max(1, round(min_run / SLOT_MIN)))
+
+        self.target: float | None = None
+        self.preset = PRESET_SMART
+        self.switched_off = False  # only for boilers without an "off" mode
+        self.offset = 0.0  # boiler thermostat minus indoor sensor
+        self.offset_known = False
+        self.t_out: float | None = None
+        self.valve = False  # actual state, reported or derived
+        self.last_learned: datetime | None = None
+        self.deviations: deque[float] = deque(maxlen=SLOTS_PER_DAY)
+
+        self._open_sec = 0.0
+        self._since: float | None = None  # last time the valve was accounted for
+        self._slot_start: float | None = None
+        self._sent: tuple[float, float] | None = None  # setpoint, time
+        self._learning = False
+        self._stopped = False
+        self._listeners: set[Callable[[], None]] = set()
+        self._store: Store[dict[str, Any]] = Store(hass, 1, f"{DOMAIN}.{entry.entry_id}")
+
+    # -- lifecycle ---------------------------------------------------------
+
+    async def async_start(self) -> None:
+        """Restore the learned state and start listening."""
+        if data := await self._store.async_load():
+            self._restore(data)
+        sources = [self.boiler, self.outdoor, self.indoor, self.valve_sensor]
+        entry = self.entry
+        entry.async_on_unload(
+            async_track_state_change_event(
+                self.hass, [s for s in sources if s], self._async_source_changed
+            )
+        )
+        entry.async_on_unload(
+            async_track_utc_time_change(
+                self.hass, self._async_slot, minute=f"/{SLOT_MIN}", second=0
+            )
+        )
+        entry.async_on_unload(
+            self.hass.async_add_shutdown_job(HassJob(self.async_stop))
+        )
+        self._account_valve()
+        await self._async_write_setpoint()
+
+    async def async_stop(self) -> None:
+        """Hand control back to the boiler thermostat and save."""
+        if self._stopped:
+            return
+        self._stopped = True
+        await self._async_write_setpoint()
+        await self._store.async_save(self._as_dict())
+
+    async def async_forget(self) -> None:
+        """Delete everything that was learned."""
+        await self._store.async_remove()
+
+    def _as_dict(self) -> dict[str, Any]:
+        engine = self.engine
+        history = engine.history
+        return {
+            "target": self.target,
+            "preset": self.preset,
+            "switched_off": self.switched_off,
+            "offset": round(self.offset, 3) if self.offset_known else None,
+            "indoor": self.indoor,
+            "valve": engine.valve,
+            "model": engine.model.as_dict(),
+            "fits": engine.fits,
+            "error": engine.error,
+            "last_learned": self.last_learned and self.last_learned.isoformat(),
+            "deviations": list(self.deviations),
+            "slot": [s.slot for s in history],
+            "t_in": [s.t_in for s in history],
+            "t_out": [s.t_out for s in history],
+            "open": [s.valve for s in history],
+        }
+
+    def _restore(self, data: dict[str, Any]) -> None:
+        engine = self.engine
+        self.target = data["target"]
+        self.preset = data["preset"]
+        self.switched_off = data["switched_off"]
+        if data["offset"] is not None and data["indoor"] == self.indoor:
+            self.offset, self.offset_known = data["offset"], True
+        if data["last_learned"]:
+            self.last_learned = dt_util.parse_datetime(data["last_learned"])
+        self.deviations.extend(data["deviations"])
+        engine.valve = self.valve = data["valve"]
+        engine.model = ThermalModel(**data["model"])
+        engine.fits, engine.error = data["fits"], data["error"]
+        columns = (data["slot"], data["t_in"], data["t_out"], data["open"])
+        engine.history = [Sample(*row) for row in zip(*columns, strict=True)]
+        engine.replay()
+        if engine.history:
+            self.t_out = engine.history[-1].t_out
+
+    # -- what the entities use ---------------------------------------------
+
+    @callback
+    def async_add_listener(self, update: Callable[[], None]) -> Callable[[], None]:
+        """Call `update` whenever something changed."""
+        self._listeners.add(update)
+        return lambda: self._listeners.discard(update)
+
+    @callback
+    def _notify(self) -> None:
+        for update in list(self._listeners):
+            update()
+
+    @property
+    def available(self) -> bool:
+        """Return whether the boiler can be read."""
+        return self._state(self.boiler) is not None
+
+    @property
+    def is_on(self) -> bool:
+        """Return whether heating is switched on."""
+        boiler = self._state(self.boiler)
+        return not self.switched_off and not (boiler and boiler.state == STATE_OFF)
+
+    async def async_set_target(self, target: float) -> None:
+        """Change the temperature to hold."""
+        self.target = target
+        if self._smart and self.engine.t_est is not None and self.t_out is not None:
+            self.engine.plan(target, self.t_out)
+        await self._async_settings_changed()
+
+    async def async_set_preset(self, preset: str) -> None:
+        """Choose between learned control and the plain thermostat."""
+        self.preset = preset
+        await self._async_settings_changed()
+
+    async def async_set_on(self, on: bool) -> None:
+        """Switch heating on or off."""
+        boiler = self._state(self.boiler)
+        modes = boiler.attributes.get(ATTR_HVAC_MODES, []) if boiler else []
+        self.switched_off = not on and HVACMode.OFF not in modes
+        if on and boiler and boiler.state == STATE_OFF:
+            choices = [m for m in (HVACMode.HEAT, HVACMode.AUTO) if m in modes]
+            choices += [m for m in modes if m != HVACMode.OFF]
+            if choices:
+                await self._async_call(SERVICE_SET_HVAC_MODE, ATTR_HVAC_MODE, choices[0])
+        elif not on and not self.switched_off:
+            await self._async_call(SERVICE_SET_HVAC_MODE, ATTR_HVAC_MODE, HVACMode.OFF)
+        await self._async_settings_changed()
+
+    async def _async_settings_changed(self) -> None:
+        self._store.async_delay_save(self._as_dict, 10)
+        await self._async_write_setpoint()
+        self._notify()
+
+    # -- readings ----------------------------------------------------------
+
+    def _state(self, entity_id: str | None) -> State | None:
+        state = self.hass.states.get(entity_id) if entity_id else None
+        if state is None or state.state == STATE_UNAVAILABLE:
+            return None
+        # Some thermostats report no mode but still have temperatures.
+        if state.state == STATE_UNKNOWN and entity_id != self.boiler:
+            return None
+        return state
+
+    @property
+    def boiler_temperature(self) -> float | None:
+        """Return the temperature the boiler thermostat acts on."""
+        state = self._state(self.boiler)
+        return _number(state.attributes.get(ATTR_CURRENT_TEMPERATURE)) if state else None
+
+    @property
+    def room_temperature(self) -> float | None:
+        """Return the temperature to hold constant."""
+        boiler = self.boiler_temperature
+        if (reading := self._indoor_reading()) is not None:
+            return reading
+        return None if boiler is None else boiler - self.offset
+
+    def _indoor_reading(self) -> float | None:
+        state = self._state(self.indoor)
+        if state is None:
+            return None
+        age = dt_util.utcnow().timestamp() - state.last_reported.timestamp()
+        return _number(state.state) if age < STALE_SEC else None
+
+    def _read_outdoor(self) -> None:
+        """Update the outdoor temperature; keep the last one if it is gone."""
+        if (state := self._state(self.outdoor)) is None:
+            return
+        raw = (
+            state.attributes.get(ATTR_TEMPERATURE)
+            if state.domain == "weather"
+            else state.state
+        )
+        if (value := _number(raw)) is not None:
+            self.t_out = value
+
+    def _account_valve(self) -> None:
+        """Add up the open time and update the valve state."""
+        now = dt_util.utcnow().timestamp()
+        if self._since is not None and self.valve:
+            self._open_sec += now - self._since
+        self._since = now
+        if self._slot_start is None:
+            self._slot_start = now
+
+        if (sensor := self._state(self.valve_sensor)) is not None:
+            self.valve = sensor.state in (STATE_ON, STATE_OPEN)
+            return
+        if (boiler := self._state(self.boiler)) is None:
+            return
+        setpoint = _number(boiler.attributes.get(ATTR_TEMPERATURE))
+        measured = self.boiler_temperature
+        if boiler.state == STATE_OFF:
+            self.valve = False
+        elif setpoint is not None and measured is not None:
+            self.valve = thermostat_valve(
+                measured, setpoint, self.hysteresis, self.valve
+            )
+
+    # -- control -----------------------------------------------------------
+
+    @property
+    def _smart(self) -> bool:
+        return self.preset == PRESET_SMART and self.is_on
+
+    async def _async_source_changed(self, _event: Event) -> None:
+        """React to a new reading."""
+        self._read_outdoor()
+        self._account_valve()
+        await self._async_write_setpoint()
+        self._notify()
+
+    async def _async_slot(self, now: datetime) -> None:
+        """Finish a five-minute slot: record, plan, act and maybe learn."""
+        if self._stopped:
+            return
+        self._read_outdoor()
+        self._account_valve()
+        start, self._slot_start = self._slot_start, self._since
+        opened, self._open_sec = self._open_sec, 0.0
+        room, boiler = self.room_temperature, self.boiler_temperature
+        if room is None or self.t_out is None or self.target is None:
+            await self._async_write_setpoint()
+            return
+
+        reading = self._indoor_reading()
+        if reading is not None and boiler is not None:
+            k = OFFSET_K if self.offset_known else 1.0
+            self.offset += k * (boiler - reading - self.offset)
+            self.offset_known = True
+
+        share = min(1.0, opened / max(1.0, self._since - start))
+        engine = self.engine
+        engine.step(
+            now.timestamp(), room, self.t_out, share, self.target if self._smart else None
+        )
+        if self.is_on:
+            self.deviations.append(round(abs(room - self.target), 2))
+        await self._async_write_setpoint()
+
+        slot = int(now.timestamp() // SLOT_SEC)
+        if slot % SAVE_EVERY == 0:
+            await self._store.async_save(self._as_dict())
+        self._notify()
+        if slot % LEARN_EVERY == 0 or engine.fits == 0 and slot % SAVE_EVERY == 0:
+            await self._async_learn()
+
+    async def _async_learn(self) -> None:
+        if self._learning:
+            return
+        self._learning = True
+        engine = self.engine
+        try:
+            result = await self.hass.async_add_executor_job(
+                fit, list(engine.history), engine.model
+            )
+        finally:
+            self._learning = False
+        engine.apply_fit(result)
+        if result.accepted:
+            self.last_learned = dt_util.utcnow()
+            _LOGGER.debug("Learned %s from %s windows", result.model, result.windows)
+            self._notify()
+
+    def _wanted_setpoint(self, boiler: State) -> float | None:
+        """Return the setpoint the boiler thermostat should have now."""
+        attributes = boiler.attributes
+        current = _number(attributes.get(ATTR_TEMPERATURE))
+        if self.target is None:
+            self.target = DEFAULT_TARGET if current is None else current
+        step = (
+            self.forced_step
+            or _number(attributes.get(ATTR_TARGET_TEMP_STEP))
+            or DEFAULT_STEP
+        )
+        low = _number(attributes.get(ATTR_MIN_TEMP)) or 5.0
+        high = _number(attributes.get(ATTR_MAX_TEMP)) or 35.0
+        if self.switched_off:
+            return low
+        goal = self.target + self.offset  # as the boiler thermostat sees it
+        measured = self.boiler_temperature
+        ready = self.engine.t_est is not None and measured is not None
+        if not self._smart or self._stopped or not ready:
+            return round(min(high, max(low, round(goal / step) * step)), 2)
+        valve = self.engine.valve
+        # Catches a frozen indoor sensor or a badly wrong model.
+        if measured > goal + SAFETY_BAND:
+            valve = False
+        elif measured < goal - SAFETY_BAND:
+            valve = True
+        return wanted_setpoint(
+            valve,
+            measured,
+            goal,
+            current,
+            hysteresis=self.hysteresis,
+            step=step,
+            low=low,
+            high=high,
+        )
+
+    async def _async_write_setpoint(self) -> None:
+        """Send the setpoint if the boiler does not have it yet."""
+        boiler = self._state(self.boiler)
+        if boiler is None or boiler.state == STATE_OFF:
+            return
+        if (value := self._wanted_setpoint(boiler)) is None:
+            return
+        current = _number(boiler.attributes.get(ATTR_TEMPERATURE))
+        if current is not None and abs(current - value) < 0.01:
+            return
+        now = dt_util.utcnow().timestamp()
+        if self._sent and self._sent[0] == value and now - self._sent[1] < RESEND_SEC:
+            return
+        self._sent = (value, now)
+        await self._async_call(SERVICE_SET_TEMPERATURE, ATTR_TEMPERATURE, value)
+
+    async def _async_call(self, service: str, key: str, value: Any) -> None:
+        try:
+            await self.hass.services.async_call(
+                CLIMATE_DOMAIN,
+                service,
+                {ATTR_ENTITY_ID: self.boiler, key: value},
+                blocking=True,
+            )
+        except HomeAssistantError as err:
+            _LOGGER.warning("%s for %s failed: %s", service, self.boiler, err)

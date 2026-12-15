@@ -1,0 +1,266 @@
+"""End-to-end test inside a real Home Assistant, with simulated time.
+
+docker run --rm -v "$PWD":/repo:ro ghcr.io/home-assistant/home-assistant:stable \
+    python3 /repo/tests/ha_e2e.py
+"""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import UTC, datetime
+import logging
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+import time
+
+REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO / "tests"))
+
+from homeassistant import bootstrap, loader  # noqa: E402
+from homeassistant.core import CoreState  # noqa: E402
+from homeassistant.helpers import event as event_helper  # noqa: E402
+from homeassistant.util import dt as dt_util  # noqa: E402
+from house import NORMAL, House, Weather  # noqa: E402
+
+BOILER = "climate.wall_thermostat"
+ADAPTIVE = "climate.living_room"
+START = 1_790_000_100 // 300 * 300.0
+
+clock = START
+time.time = lambda: clock
+dt_util.utcnow = lambda: datetime.fromtimestamp(clock, UTC)
+
+
+# The slots are driven by live() below, not by the wall clock.
+event_helper.async_track_utc_time_change = lambda *a, **k: lambda: None
+
+
+class Problems(logging.Handler):
+    def __init__(self):
+        super().__init__(logging.WARNING)
+        self.found = []
+
+    def emit(self, record):
+        text = record.getMessage()
+        if "adaptive_boiler" in text + record.name and "not been tested" not in text:
+            self.found.append(f"{record.levelname} {record.name}: {text}")
+
+
+async def make(config_dir, house):
+    from homeassistant.core import HomeAssistant
+
+    hass = HomeAssistant(str(config_dir))
+    hass.config.config_dir = str(config_dir)
+    loader.async_setup(hass)
+    hass.data["fake_house"] = house
+    config = {
+        "homeassistant": {"unit_system": "metric", "time_zone": "Asia/Seoul"},
+        "climate": [{"platform": "fake_boiler"}],
+    }
+    assert await bootstrap.async_from_config_dict(config, hass) is hass
+    hass.set_state(CoreState.running)
+    hass.states.async_set(
+        "sensor.outside", str(round(house.t_out, 1)),
+        {"device_class": "temperature", "unit_of_measurement": "°C"},
+    )
+    await hass.async_block_till_done()
+    return hass
+
+
+async def live(hass, house, minutes, watch=None, indoor=None):
+    """Advance the house and Home Assistant together, minute by minute."""
+    global clock
+    entry = hass.config_entries.async_entries("adaptive_boiler")[0]
+    temps = []
+    for _ in range(minutes):
+        clock += 60
+        house.tick()
+        if house.minute % 10 == 0:
+            hass.states.async_set("sensor.outside", str(round(house.t_out, 1)))
+        if indoor and house.minute % 5 == 0:
+            hass.states.async_set("sensor.room", str(round(house.sensor + indoor, 1)))
+        hass.data["fake_boiler"].publish()
+        await hass.async_block_till_done()
+        if clock % 300 == 0:
+            await entry.runtime_data._async_slot(dt_util.utcnow())
+            await hass.async_block_till_done()
+        temps.append(house.sensor)
+        if watch:
+            watch()
+    return temps
+
+
+async def call(hass, service, **data):
+    await hass.services.async_call(
+        "climate", service, {"entity_id": ADAPTIVE, **data}, blocking=True
+    )
+    await hass.async_block_till_done()
+
+
+async def main():
+    global clock
+    problems = Problems()
+    logging.getLogger().addHandler(problems)
+    config_dir = Path(tempfile.mkdtemp())
+    shutil.copytree(REPO / "custom_components", config_dir / "custom_components")
+    shutil.copytree(REPO / "tests/fake_boiler", config_dir / "custom_components/fake_boiler")
+
+    house = House(NORMAL, Weather(0, 5))
+    house.write(22.0)
+    hass = await make(config_dir, house)
+    flows = hass.config_entries.flow
+
+    # Setup dialog
+    form = await flows.async_init("adaptive_boiler", context={"source": "user"})
+    assert form["type"] == "form", form
+    answers = {
+        "name": "Living room", "boiler": BOILER, "outdoor": "sensor.outside",
+        "hysteresis": 0.5, "min_run": 15,
+    }
+    done = await flows.async_configure(form["flow_id"], answers)
+    assert done["type"] == "create_entry", done
+    await hass.async_block_till_done()
+    form = await flows.async_init("adaptive_boiler", context={"source": "user"})
+    again = await flows.async_configure(form["flow_id"], {**answers, "name": "x"})
+    assert again["errors"] == {"base": "already_used"}, again
+    again = await flows.async_configure(form["flow_id"], {**answers, "boiler": ADAPTIVE})
+    assert again["errors"] == {"base": "own_entity"}, again
+    print("setup dialog ok")
+
+    entry = hass.config_entries.async_entries("adaptive_boiler")[0]
+    data = entry.runtime_data
+    state = hass.states.get(ADAPTIVE)
+    print(state.state, dict(state.attributes))
+    assert state.attributes["temperature"] == 22.0  # taken over from the boiler
+    names = sorted(s.entity_id for s in hass.states.async_all("sensor"))
+    assert len(names) == 8, names
+
+    # The derived valve state must match the real one. The simulated valve
+    # follows a new setpoint one minute later, so only longer ones count.
+    wrong = streak = 0
+
+    def check():
+        nonlocal wrong, streak
+        streak = streak + 1 if data.valve != house.valve else 0
+        wrong += streak > 1
+
+    await live(hass, house, 2 * 1440, check)
+    temps = await live(hass, house, 4 * 1440, check)
+    mae = sum(abs(t - 22) for t in temps) / len(temps)
+    print(f"6 days: mean deviation {mae:.2f}, valve mismatch {wrong} min, "
+          f"writes {len(hass.data['fake_boiler'].calls)}, fits {data.engine.fits}")
+    assert mae < 0.35 and wrong == 0 and data.engine.fits > 10
+    for name in names:
+        print("  ", name, hass.states.get(name).state)
+    print("  ", dict(hass.states.get("sensor.living_room_last_learned").attributes)
+          if "sensor.living_room_last_learned" in names else "")
+
+    # Target change, plain mode, off and on
+    await call(hass, "set_temperature", temperature=20)
+    temps = await live(hass, house, 1440)
+    assert abs(temps[-1] - 20) < 0.7, temps[-1]
+    await call(hass, "set_preset_mode", preset_mode="basic")
+    assert house.setpoint == 20.0
+    await live(hass, house, 60)
+    assert house.setpoint == 20.0
+    await call(hass, "set_preset_mode", preset_mode="smart")
+    await call(hass, "set_hvac_mode", hvac_mode="off")
+    assert hass.states.get(BOILER).state == "off"
+    assert hass.states.get(ADAPTIVE).state == "off"
+    calls = len(hass.data["fake_boiler"].calls)
+    await live(hass, house, 30)
+    assert len(hass.data["fake_boiler"].calls) == calls  # leaves it alone
+    await call(hass, "turn_on")
+    assert hass.states.get(BOILER).state == "heat"
+    await call(hass, "set_temperature", temperature=22)
+    print("target, plain mode, off/on ok")
+
+    # A dead thermostat must not break anything.
+    hass.states.async_set(BOILER, "unavailable")
+    await hass.async_block_till_done()
+    assert hass.states.get(ADAPTIVE).state == "unavailable"
+    await data._async_slot(dt_util.utcnow())
+    await live(hass, house, 600)
+    assert hass.states.get(ADAPTIVE).state == "heat"
+    print("thermostat outage ok")
+
+    # Options dialog reloads and keeps what was learned.
+    model, samples = data.engine.model, len(data.engine.history)
+    options = hass.config_entries.options
+    form = await options.async_init(entry.entry_id)
+    done = await options.async_configure(
+        form["flow_id"],
+        {"boiler": BOILER, "outdoor": "sensor.outside", "hysteresis": 0.5, "min_run": 20},
+    )
+    assert done["type"] == "create_entry", done
+    await hass.async_block_till_done()
+    data = entry.runtime_data
+    assert data.engine.min_run == 4
+    assert data.engine.model == model and len(data.engine.history) == samples
+    assert data.target == 22
+    print("options and reload ok")
+
+    # A room sensor that reads 1.5 °C less than the thermostat, then freezes.
+    hass.states.async_set("sensor.room", str(round(house.sensor - 1.5, 1)),
+                          {"device_class": "temperature"})
+    form = await options.async_init(entry.entry_id)
+    done = await options.async_configure(
+        form["flow_id"],
+        {"boiler": BOILER, "outdoor": "sensor.outside", "indoor": "sensor.room",
+         "hysteresis": 0.5, "min_run": 15},
+    )
+    assert done["type"] == "create_entry", done
+    await hass.async_block_till_done()
+    data = entry.runtime_data
+    await call(hass, "set_temperature", temperature=21)
+    await live(hass, house, 1440, indoor=-1.5)
+    temps = await live(hass, house, 2 * 1440, indoor=-1.5)
+    mae = sum(abs(t - 22.5) for t in temps) / len(temps)
+    print(f"room sensor: mean deviation {mae:.2f}, offset {data.offset:.2f}")
+    assert mae < 0.35 and abs(data.offset - 1.5) < 0.15
+    hass.states.async_set("sensor.room", "19.0")  # frozen: would heat for ever
+    temps = await live(hass, house, 2 * 1440)
+    mae = sum(abs(t - 22.5) for t in temps[720:]) / len(temps[720:])
+    print(f"frozen room sensor: max {max(temps):.1f}, later deviation {mae:.2f}")
+    assert max(temps) < 22.5 + 3 and mae < 0.4
+    form = await options.async_init(entry.entry_id)
+    await options.async_configure(
+        form["flow_id"],
+        {"boiler": BOILER, "outdoor": "sensor.outside", "hysteresis": 0.5, "min_run": 15},
+    )
+    await hass.async_block_till_done()
+    data = entry.runtime_data
+    assert data.offset == 0.0
+    await call(hass, "set_temperature", temperature=22)
+
+    # Shutdown returns the thermostat to the target, a restart continues.
+    await live(hass, house, 300)
+    await hass.async_stop(force=True)
+    assert house.setpoint == 22.0, house.setpoint
+    fits = data.engine.fits
+    clock += 120
+    hass = await make(config_dir, house)
+    data = hass.config_entries.async_entries("adaptive_boiler")[0].runtime_data
+    assert data.engine.fits == fits and data.target == 22
+    temps = await live(hass, house, 2 * 1440)
+    mae = sum(abs(t - 22) for t in temps) / len(temps)
+    print(f"after restart: mean deviation {mae:.2f}")
+    assert mae < 0.35
+
+    # Removal deletes the learned data and hands the thermostat back.
+    entry = hass.config_entries.async_entries("adaptive_boiler")[0]
+    store = config_dir / ".storage" / f"adaptive_boiler.{entry.entry_id}"
+    assert store.exists()
+    print("store size", store.stat().st_size)
+    await hass.config_entries.async_remove(entry.entry_id)
+    await hass.async_block_till_done()
+    assert not store.exists() and house.setpoint == 22.0
+    print("removal ok")
+    await hass.async_stop(force=True)
+    print("log problems:", problems.found)
+    assert not problems.found
+
+
+asyncio.run(main())
