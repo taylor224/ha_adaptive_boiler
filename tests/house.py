@@ -62,6 +62,7 @@ class House:
         self.setpoint = 22.0
         self.valve = False
         self.power = True
+        self.band = 0.5
         self.actuator = 0.0
         self.minute = 0
         self.t_out = weather.mean
@@ -101,9 +102,9 @@ class House:
         before = self.valve
         if not self.power:
             self.valve = False
-        elif self.reported <= self.setpoint - 0.5 + 1e-6:
+        elif self.reported <= self.setpoint - self.band + 1e-6:
             self.valve = True
-        elif self.reported >= self.setpoint + 0.5 - 1e-6:
+        elif self.reported >= self.setpoint + self.band - 1e-6:
             self.valve = False
         self.moves += before != self.valve
         self.minute += 1

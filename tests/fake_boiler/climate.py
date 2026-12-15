@@ -5,6 +5,7 @@ from __future__ import annotations
 from homeassistant.components.climate import (
     ClimateEntity,
     ClimateEntityFeature,
+    HVACAction,
     HVACMode,
 )
 from homeassistant.const import UnitOfTemperature
@@ -36,12 +37,21 @@ class FakeBoiler(ClimateEntity):
     def __init__(self, house) -> None:
         self.house = house
         self.calls = []
+        self.reports = None  # None, "always" heating, or the "real" valve
         setattr(self, f"_attr_{NATIVE}temperature_unit", UnitOfTemperature.CELSIUS)
         self.load()
 
     def load(self) -> None:
         setattr(self, f"_attr_{NATIVE}current_temperature", self.house.reported)
         setattr(self, f"_attr_{NATIVE}target_temperature", self.house.setpoint)
+
+    @property
+    def hvac_action(self):
+        if self.reports is None:
+            return None
+        if self.reports == "always" or self.house.valve:
+            return HVACAction.HEATING
+        return HVACAction.IDLE
 
     def publish(self) -> None:
         self.load()

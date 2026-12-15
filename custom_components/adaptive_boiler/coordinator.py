@@ -10,6 +10,7 @@ from typing import Any
 
 from homeassistant.components.climate import (
     ATTR_CURRENT_TEMPERATURE,
+    ATTR_HVAC_ACTION,
     ATTR_HVAC_MODE,
     ATTR_HVAC_MODES,
     ATTR_MAX_TEMP,
@@ -17,6 +18,7 @@ from homeassistant.components.climate import (
     ATTR_TARGET_TEMP_STEP,
     SERVICE_SET_HVAC_MODE,
     SERVICE_SET_TEMPERATURE,
+    HVACAction,
     HVACMode,
 )
 from homeassistant.config_entries import ConfigEntry
@@ -69,6 +71,7 @@ STALE_SEC = 3 * 3600  # an indoor sensor silent for this long is not trusted
 # sensor may really show the same value for hours.
 STALE_SWITCH_SEC = 12 * 3600
 BLIND_SEC = 15 * 60  # time without any temperature before the switch goes on
+REPORTED_ACTIONS = {HVACAction.HEATING.value, HVACAction.IDLE.value}
 OFFSET_K = SLOT_MIN / (24 * 60)  # sensor offset follows over about a day
 
 type BoilerConfigEntry = ConfigEntry[BoilerCoordinator]
@@ -113,6 +116,10 @@ class BoilerCoordinator:
         self.offset_known = False
         self.t_out: float | None = None
         self.valve = False  # actual state, reported or derived
+        self.valve_source = "calculated"
+        # Some thermostats report "heating" whenever they are on. Only one
+        # that has also reported "idle" says something about the valve.
+        self._actions: set[str] = set()
         self.last_learned: datetime | None = None
         self.deviations: deque[float] = deque(maxlen=SLOTS_PER_DAY)
 
@@ -171,6 +178,8 @@ class BoilerCoordinator:
             "switched_off": self.switched_off,
             "offset": round(self.offset, 3) if self.offset_known else None,
             "indoor": self.indoor,
+            "boiler": self.boiler,
+            "actions": sorted(self._actions),
             "valve": engine.valve,
             "model": engine.model.as_dict(),
             "fits": engine.fits,
@@ -190,6 +199,8 @@ class BoilerCoordinator:
         self.switched_off = data["switched_off"]
         if data["offset"] is not None and data["indoor"] == self.indoor:
             self.offset, self.offset_known = data["offset"], True
+        if data.get("boiler") == self.boiler:  # both added in 1.2.0
+            self._actions.update(data["actions"])
         if data["last_learned"]:
             self.last_learned = dt_util.parse_datetime(data["last_learned"])
         self.deviations.extend(data["deviations"])
@@ -321,12 +332,22 @@ class BoilerCoordinator:
 
         if (sensor := self._state(self.valve_sensor)) is not None:
             self.valve = sensor.state in (STATE_ON, STATE_OPEN)
+            self.valve_source = "sensor"
             return
         if (boiler := self._state(self.boiler)) is None:
             return
         if self.is_switch:
             self.valve = boiler.state == STATE_ON
+            self.valve_source = "switch"
             return
+        action = boiler.attributes.get(ATTR_HVAC_ACTION)
+        if boiler.state != STATE_OFF and action in REPORTED_ACTIONS:
+            self._actions.add(str(action))
+            if self._actions == REPORTED_ACTIONS:
+                self.valve = action == HVACAction.HEATING
+                self.valve_source = "hvac_action"
+                return
+        self.valve_source = "calculated"
         setpoint = _number(boiler.attributes.get(ATTR_TEMPERATURE))
         measured = self.boiler_temperature
         if boiler.state == STATE_OFF:

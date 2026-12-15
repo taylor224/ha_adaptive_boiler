@@ -64,6 +64,7 @@ class AdaptiveThermostat(BoilerEntity, ClimateEntity):
         setattr(self, _ATTR_TARGET, data.target)
         self._attr_preset_mode = data.preset
         self._attr_hvac_mode = HVACMode.HEAT if data.is_on else HVACMode.OFF
+        self._attr_extra_state_attributes = {"valve_source": data.valve_source}
         if not data.is_on:
             self._attr_hvac_action = HVACAction.OFF
         else:

@@ -18,7 +18,7 @@
           "boiler": "Climate entity whose setpoint can be changed or, if there is none, the switch that turns the boiler on and off",
           "outdoor": "Temperature sensor or weather entity",
           "indoor": "Required with a switch. With a climate entity it can stay empty to use the current temperature of the thermostat",
-          "valve": "Leave empty to derive the valve state from setpoint and current temperature, or from the switch",
+          "valve": "Leave empty to use the action reported by the thermostat (hvac_action). Without one, the state is derived from setpoint and current temperature, or from the switch",
           "hysteresis": "The valve opens this far below the setpoint and closes this far above it",
           "setpoint_step": "Not used with a switch. Leave empty to use the step reported by the thermostat, or 0.5 if it reports none",
           "min_run": "Shortest time between two valve movements"
@@ -49,7 +49,7 @@
           "boiler": "Climate entity whose setpoint can be changed or, if there is none, the switch that turns the boiler on and off",
           "outdoor": "Temperature sensor or weather entity",
           "indoor": "Required with a switch. With a climate entity it can stay empty to use the current temperature of the thermostat",
-          "valve": "Leave empty to derive the valve state from setpoint and current temperature, or from the switch",
+          "valve": "Leave empty to use the action reported by the thermostat (hvac_action). Without one, the state is derived from setpoint and current temperature, or from the switch",
           "hysteresis": "The valve opens this far below the setpoint and closes this far above it",
           "setpoint_step": "Not used with a switch. Leave empty to use the step reported by the thermostat, or 0.5 if it reports none",
           "min_run": "Shortest time between two valve movements"

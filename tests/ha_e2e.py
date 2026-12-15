@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import UTC, datetime
+import json
 import logging
 from pathlib import Path
 import shutil
@@ -240,10 +241,31 @@ async def main():
     print("  ", dict(hass.states.get("sensor.living_room_last_learned").attributes)
           if "sensor.living_room_last_learned" in names else "")
 
+    # A thermostat that switches earlier than configured. Only the action it
+    # reports can tell, but not if it always claims to be heating.
+    assert data.valve_source == "calculated"
+    await call(hass, "set_preset_mode", preset_mode="basic")
+    house.band = 0.2
+    missed = {}
+    for reports in (None, "always", "real"):
+        hass.data["fake_boiler"].reports = reports
+        await live(hass, house, 720)
+        wrong = streak = 0
+        await live(hass, house, 1440, check)
+        missed[reports] = wrong
+        source = hass.states.get(ADAPTIVE).attributes["valve_source"]
+        assert source == ("hvac_action" if reports == "real" else "calculated")
+    print("minutes with a wrong valve state:", missed)
+    assert missed["real"] == 0 and missed[None] > 60 and missed["always"] > 60
+    house.band = 0.5
+    await call(hass, "set_preset_mode", preset_mode="smart")
+    await live(hass, house, 1440)
+
     # Target change, plain mode, off and on
     await call(hass, "set_temperature", temperature=20)
-    temps = await live(hass, house, 1440)
-    assert abs(temps[-1] - 20) < 0.7, temps[-1]
+    temps = (await live(hass, house, 1440))[720:]
+    mae = sum(abs(t - 20) for t in temps) / len(temps)
+    assert mae < 0.4, mae
     await call(hass, "set_preset_mode", preset_mode="basic")
     assert house.setpoint == 20.0
     await live(hass, house, 60)
@@ -323,6 +345,12 @@ async def main():
     await hass.async_stop(force=True)
     assert house.setpoint == 22.0, house.setpoint
     fits = data.engine.fits
+    assert data.valve_source == "hvac_action"
+    store = config_dir / ".storage" / f"adaptive_boiler.{entry.entry_id}"
+    saved = json.loads(store.read_text())
+    assert saved["data"]["actions"] == ["heating", "idle"]
+    del saved["data"]["actions"], saved["data"]["boiler"]  # as saved by 1.1.0
+    store.write_text(json.dumps(saved))
     clock += 120
     hass = await make(config_dir, house)
     data = hass.config_entries.async_entries("adaptive_boiler")[0].runtime_data
