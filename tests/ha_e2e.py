@@ -278,7 +278,8 @@ async def main():
     assert len(names) == 8, names
 
     # The derived valve state must match the real one. The simulated valve
-    # follows a new setpoint one minute later, so only longer ones count.
+    # follows a new setpoint one minute later, so only longer ones count. A
+    # reading that moves by 0.1 °C in that minute delays it once more.
     wrong = streak = 0
 
     def check():
@@ -291,7 +292,7 @@ async def main():
     mae = sum(abs(t - 22) for t in temps) / len(temps)
     print(f"6 days: mean deviation {mae:.2f}, valve mismatch {wrong} min, "
           f"writes {len(hass.data['fake_boiler'].calls)}, fits {data.engine.fits}")
-    assert mae < 0.35 and wrong == 0 and data.engine.fits > 10
+    assert mae < 0.35 and wrong <= 5 and data.engine.fits > 10
     for name in names:
         print("  ", name, hass.states.get(name).state)
     print("  ", dict(hass.states.get("sensor.living_room_last_learned").attributes)
@@ -396,11 +397,41 @@ async def main():
     assert data.offset == 0.0
     await call(hass, "set_temperature", temperature=22)
 
+    # The reset button forgets what was learned and learning starts over.
+    button = next(
+        s.entity_id for s in hass.states.async_all("button")
+        if s.entity_id.startswith("button.living_room")
+    )
+    archive = config_dir / ".storage" / f"adaptive_boiler.{entry.entry_id}.archive"
+    assert data.engine.fits > 0 and data.engine.history
+    assert len(data.engine.archive) > 5
+    assert len(json.loads(archive.read_text())["data"]["days"]) == len(data.engine.archive)
+    await hass.services.async_call(
+        "button", "press", {"entity_id": button}, blocking=True
+    )
+    await hass.async_block_till_done()
+    assert data.engine.fits == 0 and not data.engine.history
+    assert not data.engine.archive and not archive.exists()
+    assert not any(data.engine.profile)
+    assert data.engine.model == type(data.engine.model)() and not data.deviations
+    saved = json.loads(
+        (config_dir / ".storage" / f"adaptive_boiler.{entry.entry_id}").read_text()
+    )
+    assert saved["data"]["slot"] == [] and saved["data"]["fits"] == 0
+    assert data.target == 22 and hass.states.get(ADAPTIVE).state == "heat"
+    temps = await live(hass, house, 2 * 1440)
+    mae = sum(abs(t - 22) for t in temps[1440:]) / 1440
+    print(f"after reset: {data.engine.fits} fits, second day deviation {mae:.2f}")
+    assert data.engine.fits > 3 and mae < 0.4
+
     # Shutdown returns the thermostat to the target, a restart continues.
     await live(hass, house, 300)
     await hass.async_stop(force=True)
     assert house.setpoint == 22.0, house.setpoint
-    fits = data.engine.fits
+    profile = data.engine.profile
+    assert any(profile)
+    fits, days = data.engine.fits, [d.number for d in data.engine.archive]
+    assert days and archive.exists()
     assert data.valve_source == "hvac_action"
     store = config_dir / ".storage" / f"adaptive_boiler.{entry.entry_id}"
     saved = json.loads(store.read_text())
@@ -411,6 +442,8 @@ async def main():
     hass = await make(config_dir, house)
     data = hass.config_entries.async_entries("adaptive_boiler")[0].runtime_data
     assert data.engine.fits == fits and data.target == 22
+    assert [d.number for d in data.engine.archive][: len(days)] == days
+    assert data.engine.profile == profile
     temps = await live(hass, house, 2 * 1440)
     mae = sum(abs(t - 22) for t in temps) / len(temps)
     print(f"after restart: mean deviation {mae:.2f}")
@@ -424,6 +457,7 @@ async def main():
     await hass.config_entries.async_remove(entry.entry_id)
     await hass.async_block_till_done()
     assert not store.exists() and house.setpoint == 22.0
+    assert not archive.exists()
     print("removal ok")
     await hass.async_stop(force=True)
     print("log problems:", problems.found)

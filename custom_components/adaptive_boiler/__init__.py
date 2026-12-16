@@ -7,7 +7,7 @@ from homeassistant.core import HomeAssistant
 
 from .coordinator import BoilerConfigEntry, BoilerCoordinator
 
-PLATFORMS = [Platform.CLIMATE, Platform.SENSOR]
+PLATFORMS = [Platform.BUTTON, Platform.CLIMATE, Platform.SENSOR]
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: BoilerConfigEntry) -> bool:

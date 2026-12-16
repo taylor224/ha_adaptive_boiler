@@ -8,7 +8,7 @@ import unittest
 from house import LEAKY, NORMAL, TIGHT, House, Weather
 from sim import START, Engine, run_learned, run_plain, thermostat_valve, wanted_setpoint
 
-from adaptive_boiler.model import Sample, ThermalModel, fit
+from adaptive_boiler.model import Day, Sample, ThermalModel, choose_days, fit
 
 
 class Setpoint(unittest.TestCase):
@@ -75,6 +75,38 @@ class State(unittest.TestCase):
         self.feed(engine, 500, 1, t=15.0)
         self.assertEqual(engine.t_est, 15.0)
         self.assertEqual(engine.drift, 0.0)
+
+
+def day(number, t_out, valve=0.5):
+    """Return an archived day with constant weather."""
+    first = number * 288
+    return Day.from_samples([Sample(first + i, 22.0, t_out, valve) for i in range(288)])
+
+
+class Archive(unittest.TestCase):
+    def test_keeps_finished_heated_days_once(self):
+        engine = Engine()
+        for i in range(3 * 288 + 10):
+            number = i // 288
+            engine.history.append(Sample(i, 22.0, 5.0, 0.4 if number != 1 else 0.0))
+        self.assertTrue(engine.archive_days())
+        self.assertEqual([d.number for d in engine.archive], [0, 2])
+        self.assertFalse(engine.archive_days())
+
+    def test_round_trip(self):
+        before = day(19_000, -3.2, 0.37)
+        after = Day.from_list(before.as_list())
+        self.assertEqual(after.number, before.number)
+        self.assertLess(abs(after.rows - before.rows).max(), 0.006)
+
+    def test_prefers_similar_weather(self):
+        archive = [day(n, -5.0) for n in range(100, 130)]
+        archive += [day(n, 10.0) for n in range(200, 230)]
+        chosen = choose_days(archive, now=9.0, today=500)
+        self.assertTrue(chosen)
+        self.assertTrue(all(d.number >= 200 for d in chosen))
+        chosen = choose_days(archive, now=-4.0, today=500)
+        self.assertTrue(all(d.number < 200 for d in chosen))
 
 
 class Learning(unittest.TestCase):

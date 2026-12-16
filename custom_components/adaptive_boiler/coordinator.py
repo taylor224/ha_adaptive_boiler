@@ -60,7 +60,7 @@ from .const import (
     SWITCH_DOMAINS,
 )
 from .controller import SAFETY_BAND, Engine, thermostat_valve, wanted_setpoint
-from .model import SLOT_MIN, SLOT_SEC, SLOTS_PER_DAY, Sample, ThermalModel, fit
+from .model import SLOT_MIN, SLOT_SEC, SLOTS_PER_DAY, Day, Sample, ThermalModel, fit
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -77,6 +77,7 @@ STALE_SWITCH_SEC = 12 * 3600
 BLIND_SEC = 15 * 60  # time without any temperature before the switch goes on
 REPORTED_ACTIONS = {HVACAction.HEATING.value, HVACAction.IDLE.value}
 OFFSET_K = SLOT_MIN / (24 * 60)  # sensor offset follows over about a day
+OFFSET_MISS = 0.5  # °C of difference that counts at most
 
 type BoilerConfigEntry = ConfigEntry[BoilerCoordinator]
 
@@ -138,9 +139,15 @@ class BoilerCoordinator:
         self._tries = {True: 0, False: 0}
         self._cancel_recheck: Callable[[], None] | None = None
         self._learning = False
+        self._resets = 0
         self._stopped = False
         self._listeners: set[Callable[[], None]] = set()
-        self._store: Store[dict[str, Any]] = Store(hass, 1, f"{DOMAIN}.{entry.entry_id}")
+        key = f"{DOMAIN}.{entry.entry_id}"
+        self._store: Store[dict[str, Any]] = Store(hass, 1, key)
+        # Years of data, written once a day and apart from the hourly file.
+        self._archive_store: Store[dict[str, Any]] = Store(
+            hass, 1, f"{key}.archive", serialize_in_event_loop=False
+        )
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -148,6 +155,11 @@ class BoilerCoordinator:
         """Restore the learned state and start listening."""
         if data := await self._store.async_load():
             self._restore(data)
+        if stored := await self._archive_store.async_load():
+            self.engine.archive = await self.hass.async_add_executor_job(
+                lambda: [Day.from_list(day) for day in stored["days"]]
+            )
+        await self._async_archive_days()
         sources = [self.boiler, self.outdoor, self.indoor, self.valve_sensor]
         entry = self.entry
         entry.async_on_unload(
@@ -177,8 +189,39 @@ class BoilerCoordinator:
         await self._store.async_save(self._as_dict())
 
     async def async_forget(self) -> None:
-        """Delete everything that was learned."""
+        """Delete the stored data, when the entry is removed."""
         await self._store.async_remove()
+        await self._archive_store.async_remove()
+
+    async def _async_archive_days(self) -> None:
+        """Move finished days to the archive and save it.
+
+        Saved right away: a delayed save could still run after a reload or a
+        reset and bring old data back.
+        """
+        if not self.engine.archive_days():
+            return
+        resets, days = self._resets, list(self.engine.archive)
+        data = await self.hass.async_add_executor_job(
+            lambda: {"days": [day.as_list() for day in days]}
+        )
+        if resets == self._resets:
+            await self._archive_store.async_save(data)
+
+    async def async_reset_learning(self) -> None:
+        """Start learning from scratch; settings stay as they are."""
+        _LOGGER.info("Learned data of %s reset", self.entry.title)
+        self._resets += 1  # a fit that is still running must not come back
+        self.engine.forget()
+        self.deviations.clear()
+        self.offset, self.offset_known = 0.0, False
+        self.last_learned = None
+        self._hard = {True: 0, False: 0}
+        self._tries = {True: 0, False: 0}
+        self._behind = None
+        await self._archive_store.async_remove()
+        await self._store.async_save(self._as_dict())
+        self._notify()
 
     def _as_dict(self) -> dict[str, Any]:
         engine = self.engine
@@ -194,6 +237,8 @@ class BoilerCoordinator:
             "valve": engine.valve,
             "model": engine.model.as_dict(),
             "fits": engine.fits,
+            "archived": engine.archived,
+            "profile": list(engine.profile),
             "error": engine.error,
             "last_learned": self.last_learned and self.last_learned.isoformat(),
             "deviations": list(self.deviations),
@@ -218,6 +263,8 @@ class BoilerCoordinator:
         engine.valve = self.valve = data["valve"]
         engine.model = ThermalModel(**data["model"])
         engine.fits, engine.error = data["fits"], data["error"]
+        engine.archived = data.get("archived", 0)  # both added in 1.4.0
+        engine.profile = tuple(data.get("profile", engine.profile))
         columns = (data["slot"], data["t_in"], data["t_out"], data["open"])
         engine.history = [Sample(*row) for row in zip(*columns, strict=True)]
         engine.replay()
@@ -396,8 +443,10 @@ class BoilerCoordinator:
 
         reading = self._indoor_reading()
         if reading is not None and boiler is not None:
-            k = OFFSET_K if self.offset_known else 1.0
-            self.offset += k * (boiler - reading - self.offset)
+            gap = boiler - reading - self.offset
+            if self.offset_known:  # a frozen sensor must not pull it away
+                gap = OFFSET_K * max(-OFFSET_MISS, min(OFFSET_MISS, gap))
+            self.offset += gap
             self.offset_known = True
 
         share = min(1.0, opened / max(1.0, self._since - start))
@@ -411,6 +460,7 @@ class BoilerCoordinator:
 
         slot = int(now.timestamp() // SLOT_SEC)
         if slot % SAVE_EVERY == 0:
+            await self._async_archive_days()
             await self._store.async_save(self._as_dict())
         self._notify()
         if slot % LEARN_EVERY == 0 or engine.fits == 0 and slot % SAVE_EVERY == 0:
@@ -420,13 +470,15 @@ class BoilerCoordinator:
         if self._learning:
             return
         self._learning = True
-        engine = self.engine
+        engine, resets = self.engine, self._resets
         try:
             result = await self.hass.async_add_executor_job(
-                fit, list(engine.history), engine.model
+                fit, list(engine.history), engine.model, list(engine.archive)
             )
         finally:
             self._learning = False
+        if resets != self._resets:
+            return
         engine.apply_fit(result)
         if result.accepted:
             self.last_learned = dt_util.utcnow()

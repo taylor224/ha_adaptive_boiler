@@ -46,9 +46,7 @@ def _open_share(data: BoilerCoordinator) -> float | None:
 def _needed_share(data: BoilerCoordinator) -> float | None:
     if data.t_out is None or data.target is None:
         return None
-    return 100 * data.engine.model.steady_duty(
-        data.target, data.t_out, data.engine.drift
-    )
+    return 100 * data.engine.needed_duty(data.target, data.t_out)
 
 
 def _floor_lag(data: BoilerCoordinator) -> float:
@@ -118,6 +116,8 @@ SENSORS = (
         attributes=lambda data: {
             "runs": data.engine.fits,
             "recorded_hours": round(len(data.engine.history) * DT),
+            "archived_days": len(data.engine.archive),
+            "similar_days_used": data.engine.archived,
             "drift": round(data.engine.drift, 2),
             **{k: round(v, 3) for k, v in data.engine.model.as_dict().items()},
         },

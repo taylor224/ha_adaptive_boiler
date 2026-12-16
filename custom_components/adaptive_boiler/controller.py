@@ -9,11 +9,15 @@ from math import ceil, exp, floor
 import numpy as np
 
 from .model import (
+    ARCHIVE_DAYS,
+    ARCHIVE_HEATED,
     DT,
     HISTORY_SLOTS,
+    FLAT,
     MAX_FILL,
     SLOT_SEC,
     SLOTS_PER_DAY,
+    Day,
     FitResult,
     Sample,
     ThermalModel,
@@ -88,14 +92,17 @@ class Engine:
     min_run: int = 3  # slots the valve keeps a state
     model: ThermalModel = field(default_factory=ThermalModel)
     history: list[Sample] = field(default_factory=list)
+    archive: list[Day] = field(default_factory=list)  # heated days, oldest first
     t_est: float | None = None  # filtered room temperature
-    drift: float = 0.0  # °C/h the model does not explain right now
+    profile: tuple[float, ...] = FLAT  # °C/h expected at each hour of the day
+    drift: float = 0.0  # °C/h that neither model nor profile explain right now
     heat: float = 0.0  # floor heat, 0..1
     walls: float = 0.0  # wall temperature
     valve: bool = False  # planned state
     held: int = 99  # slots since the last planned movement
     fits: int = 0
     error: float | None = None
+    archived: int = 0  # archived days the present model was learned from
 
     def step(
         self,
@@ -116,6 +123,8 @@ class Engine:
         if last is not None and slot < last:
             # The clock was set back: drop what was recorded "in the future".
             self.history = [s for s in self.history if s.slot < slot]
+            today = slot // SLOTS_PER_DAY
+            self.archive = [d for d in self.archive if d.number < today]
             last = self.t_est = None
         self.history.append(
             Sample(slot, round(t_in, 3), round(t_out, 2), round(valve_share, 3))
@@ -148,7 +157,9 @@ class Engine:
         """Update the filtered temperature and the unexplained drift."""
         m = self.model
         predicted = self.t_est + DT * (
-            m.rate(self.t_est, t_out, self.heat, self.walls) + self.drift
+            m.rate(self.t_est, t_out, self.heat, self.walls)
+            + self.drift
+            + float(self._expected(-1, 1)[0])
         )
         self.walls += m.mass_k * (self.t_est - self.walls)
         self.heat += m.heat_k * (self._recorded_valve(m.delay) - self.heat)
@@ -161,6 +172,12 @@ class Engine:
         self.t_est = predicted + (1 - keep**2) * miss
         drift = self.drift * DRIFT_K + (1 - keep) ** 2 / DT * miss
         self.drift = max(-MAX_DRIFT, min(MAX_DRIFT, drift))
+
+    def _expected(self, start: int, count: int) -> np.ndarray:
+        """Return the daily profile for slots counted from the newest one."""
+        slots = self.history[-1].slot + start + np.arange(count) + 0.5
+        hours = slots % SLOTS_PER_DAY * DT - 0.5  # values belong to mid-hour
+        return np.interp(hours % 24, np.arange(25), [*self.profile, self.profile[0]])
 
     def _resolution(self) -> float:
         """Return the smallest temperature change seen in the last day."""
@@ -179,15 +196,23 @@ class Engine:
         heat = np.full(plans, self.heat)
         walls = np.full(plans, self.walls)
         drift = self.drift
+        expected = self._expected(0, HORIZON)
         out = np.empty((plans, HORIZON))
         for i in range(HORIZON):
-            change = DT * (m.rate(t, t_out, heat, walls) + drift)
+            change = DT * (m.rate(t, t_out, heat, walls) + drift + expected[i])
             drift *= DRIFT_K
             walls = walls + m.mass_k * (t - walls)
             t = t + change
             heat = heat + m.heat_k * (source[:, i] - heat)
             out[:, i] = t
         return out
+
+    def needed_duty(self, target: float, t_out: float) -> float:
+        """Return the valve share that holds the target over the horizon."""
+        extra = self.drift
+        if self.history:
+            extra += float(self._expected(0, HORIZON).mean())
+        return self.model.steady_duty(target, t_out, extra)
 
     def plan(self, target: float, t_out: float) -> None:
         """Pick the valve plan that keeps the room closest to the target.
@@ -196,7 +221,7 @@ class Engine:
         then the share that would hold the target. Only its first slot is used;
         the next slot plans again with a new measurement.
         """
-        duty = self.model.steady_duty(target, t_out, self.drift)
+        duty = self.needed_duty(target, t_out)
         hold = max(0, self.min_run - self.held)
         plans = [
             (wait, run)
@@ -222,14 +247,40 @@ class Engine:
         if self.t_est is None or not self.history:
             return None
         valves = np.full(
-            (1, HORIZON), self.model.steady_duty(target, t_out, self.drift)
+            (1, HORIZON), self.needed_duty(target, t_out)
         )
         valves[0, : self.min_run] = float(self.valve)
         return float(self._simulate(valves, t_out)[0, slots - 1])
 
+    def archive_days(self) -> bool:
+        """Archive the finished heated days; return whether there were any."""
+        if not self.history:
+            return False
+        today = self.history[-1].slot // SLOTS_PER_DAY
+        known = self.archive[-1].number if self.archive else -1
+        days: dict[int, list[Sample]] = {}
+        for sample in self.history:
+            number = sample.slot // SLOTS_PER_DAY
+            if known < number < today:
+                days.setdefault(number, []).append(sample)
+        new = [
+            Day.from_samples(samples)
+            for samples in days.values()
+            if sum(s.valve for s in samples) >= ARCHIVE_HEATED
+        ]
+        self.archive.extend(new)
+        while self.archive and self.archive[0].number < today - ARCHIVE_DAYS:
+            del self.archive[0]
+        return bool(new)
+
+    def forget(self) -> None:
+        """Drop everything learned and recorded; the valve plan stays."""
+        fresh = Engine(min_run=self.min_run, valve=self.valve)
+        self.__dict__.update(fresh.__dict__)
+
     def learn(self) -> FitResult:
         """Fit the model (slow; run in an executor)."""
-        return fit(list(self.history), self.model)
+        return fit(list(self.history), self.model, list(self.archive))
 
     def apply_fit(self, result: FitResult) -> None:
         """Adopt a learning result and replay the last day with it."""
@@ -237,6 +288,8 @@ class Engine:
             return
         self.fits += 1
         self.error = result.error
+        self.archived = result.archived
+        self.profile = result.profile
         self.model = result.model
         self.replay()
 

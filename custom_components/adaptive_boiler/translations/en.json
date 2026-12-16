@@ -64,6 +64,11 @@
     }
   },
   "entity": {
+    "button": {
+      "reset_learning": {
+        "name": "Reset learned data"
+      }
+    },
     "climate": {
       "boiler": {
         "state_attributes": {

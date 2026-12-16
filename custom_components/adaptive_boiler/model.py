@@ -17,7 +17,7 @@ reacts to the valve.
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from math import exp, log
 
 import numpy as np
@@ -38,6 +38,21 @@ MIN_WINDOWS = 8
 MIN_HEATED_H = 3.0  # hours of open valve needed to learn anything about it
 HALF_LIFE_DAYS = 7.0
 MAX_DELAY = 8  # slots
+
+# Days older than the history are archived and used again when the weather is
+# alike: the heating water, the sun and the draughts change with the seasons.
+ARCHIVE_DAYS = 5 * 365
+ARCHIVE_HEATED = 6  # slots of open valve that make a day worth keeping
+ALIKE_OUT = 3.0  # °C difference of the daily outdoor mean that still counts
+ALIKE_WEIGHT = 0.5  # weight of such a day compared with today
+ALIKE_HALF_LIFE = 2 * 365.0  # days; houses change over the years
+ALIKE_DAYS = 40  # archived days used for one fit
+WORSE = 1.15  # error ratio on recent days that rules the archive out
+
+# What sun and habits add to the model at each hour of the (UTC) day.
+PROFILE_PRIOR = 2.0  # days without any pattern that the data has to outweigh
+PROFILE_LIMIT = 1.5  # °C/h
+FLAT = (0.0,) * 24
 
 
 @dataclass(frozen=True)
@@ -110,6 +125,39 @@ class Sample:
 
 
 @dataclass(frozen=True)
+class Day:
+    """One archived UTC day, rows of [slot, t_in, t_out, valve]."""
+
+    number: int
+    rows: np.ndarray
+
+    @classmethod
+    def from_samples(cls, samples: list[Sample]) -> Day:
+        """Pack the samples of one day."""
+        rows = [(s.slot, s.t_in, s.t_out, s.valve) for s in samples]
+        return cls(samples[0].slot // SLOTS_PER_DAY, np.array(rows, np.float32))
+
+    @property
+    def t_out(self) -> float:
+        """Return the mean outdoor temperature."""
+        return float(self.rows[:, 2].mean())
+
+    def as_list(self) -> list:
+        """Return a compact JSON-serialisable form."""
+        scaled = np.rint(self.rows[:, 1:] * (100, 10, 100)).astype(int)
+        offsets = self.rows[:, 0].astype(int) - self.number * SLOTS_PER_DAY
+        return [self.number, offsets.tolist(), *scaled.T.tolist()]
+
+    @classmethod
+    def from_list(cls, data: list) -> Day:
+        """Read what as_list wrote."""
+        number, offsets, *columns = data
+        slots = np.array(offsets) + number * SLOTS_PER_DAY
+        values = np.array(columns).T / (100, 10, 100)
+        return cls(number, np.column_stack([slots, values]).astype(np.float32))
+
+
+@dataclass(frozen=True)
 class FitResult:
     """Outcome of one learning run."""
 
@@ -117,13 +165,17 @@ class FitResult:
     accepted: bool
     windows: int
     error: float | None = None  # typical 3 h prediction error of `model`
+    archived: int = 0  # archived days the model was learned from
+    profile: tuple[float, ...] = FLAT  # °C/h per hour of the day
 
 
-def split_segments(samples: list[Sample]) -> list[np.ndarray]:
+def to_rows(samples: list[Sample]) -> np.ndarray:
+    """Return samples as rows of [slot, t_in, t_out, valve]."""
+    return np.array([(s.slot, s.t_in, s.t_out, s.valve) for s in samples], float)
+
+
+def split_segments(data: np.ndarray) -> list[np.ndarray]:
     """Return gap-free [slot, t_in, t_out, valve] arrays; fill short gaps."""
-    if not samples:
-        return []
-    data = np.array([(s.slot, s.t_in, s.t_out, s.valve) for s in samples], float)
     cuts = np.flatnonzero(np.diff(data[:, 0]) > MAX_FILL) + 1
     out = []
     for part in np.split(data, cuts):
@@ -177,13 +229,30 @@ def _noise(resolution: float) -> tuple[np.ndarray, np.ndarray]:
     return np.linalg.inv(np.linalg.cholesky(cov)), cov
 
 
-class _Windows:
-    """The history cut into simulation windows."""
+def alike(t_out: np.ndarray, now: float, age: np.ndarray) -> np.ndarray:
+    """Return how much days count because their weather was like today's."""
+    near = np.exp(-0.5 * ((t_out - now) / ALIKE_OUT) ** 2)
+    return ALIKE_WEIGHT * near * 0.5 ** (age / ALIKE_HALF_LIFE)
 
-    def __init__(self, samples: list[Sample]) -> None:
-        self.segments = split_segments(samples)
+
+def choose_days(archive: list[Day], now: float, today: int) -> list[Day]:
+    """Return the archived days that tell most about the present weather."""
+    if not archive:
+        return []
+    t_out = np.array([d.t_out for d in archive])
+    age = today - np.array([d.number for d in archive], float)
+    weight = alike(t_out, now, age)
+    best = np.argsort(-weight)[:ALIKE_DAYS]
+    return [archive[i] for i in sorted(best) if weight[i] > 0.1 * ALIKE_WEIGHT]
+
+
+class _Windows:
+    """Recorded rows cut into simulation windows."""
+
+    def __init__(self, rows: np.ndarray) -> None:
+        self.segments = split_segments(rows)
         starts, ages = [], []
-        newest = samples[-1].slot if samples else 0
+        self.newest = newest = rows[-1, 0]
         for n, seg in enumerate(self.segments):
             for i in range(WARMUP, len(seg) - WINDOW, STRIDE):
                 starts.append((n, i))
@@ -204,6 +273,18 @@ class _Windows:
         # A rounded start temperature is improved with its neighbours.
         before = joined[:, 1][self.index[:, :1] - np.arange(3)]
         self.start = before.mean(axis=1)
+        # Mean outdoor temperature of the day each window belongs to.
+        day = joined[:, 0].astype(int) // SLOTS_PER_DAY
+        self._first_day = day.min()
+        first = day - self._first_day
+        count = np.bincount(first)
+        self._day_mean = np.bincount(first, joined[:, 2]) / np.maximum(count, 1)
+        self.day_out = self.out_of(joined[:, 0][self.index[:, 0]])
+        self.now_out = float(rows[-SLOTS_PER_DAY:, 2].mean())
+
+    def out_of(self, slots: np.ndarray) -> np.ndarray:
+        """Return the mean outdoor temperature of the days of these slots."""
+        return self._day_mean[slots.astype(int) // SLOTS_PER_DAY - self._first_day]
 
     def misses(self, model: ThermalModel) -> np.ndarray:
         """Return measured minus simulated temperatures per window."""
@@ -221,6 +302,52 @@ class _Windows:
         return np.column_stack(out)
 
 
+def daily_profile(windows: _Windows, model: ThermalModel) -> tuple[float, ...]:
+    """Return the typical rate the model misses at each hour of the day.
+
+    Counts the same days as the fit does: the recent ones and those with
+    similar weather, so the sun of the present season. Medians keep single
+    events such as airing or a broken sensor out.
+    """
+    hour = 60 // SLOT_MIN
+    newest = windows.newest
+    hours, misses, trusts = [], [], []
+    for seg in windows.segments:
+        if len(seg) <= WARMUP + hour:
+            continue
+        t_in, t_out = seg[:, 1], seg[:, 2]
+        heat = floor_heat(seg[:, 3], model)
+        rate = model.rate(t_in, t_out, heat, wall_temperature(t_in, model))
+        summed = np.concatenate([[0.0], np.cumsum(rate)])
+        start = np.arange(WARMUP, len(seg) - hour)
+        miss = t_in[start + hour] - t_in[start]
+        miss = miss - (summed[start + hour] - summed[start]) / hour
+        age = (newest - seg[start, 0]) / SLOTS_PER_DAY
+        trust = np.maximum(
+            0.5 ** (age / HALF_LIFE_DAYS),
+            alike(windows.out_of(seg[start, 0]), windows.now_out, age),
+        )
+        hours.append((seg[start, 0].astype(int) + hour // 2) % SLOTS_PER_DAY // hour)
+        misses.append(miss)
+        trusts.append(trust)
+    if not hours:
+        return FLAT
+    hours, misses, trusts = map(np.concatenate, (hours, misses, trusts))
+    profile = []
+    for h in range(24):
+        here = hours == h
+        miss, trust = misses[here], trusts[here]
+        weight = trust.sum()
+        if not weight:
+            profile.append(0.0)
+            continue
+        order = np.argsort(miss)
+        middle = np.searchsorted(np.cumsum(trust[order]), weight / 2)
+        typical = float(np.clip(miss[order][middle], -PROFILE_LIMIT, PROFILE_LIMIT))
+        profile.append(round(typical * weight / (weight + PROFILE_PRIOR * hour), 4))
+    return tuple(profile)
+
+
 def _score(windows: _Windows, model: ThermalModel, white: np.ndarray) -> np.ndarray:
     """Return the squared, whitened miss of every window."""
     return ((windows.misses(model) @ white.T) ** 2).sum(axis=1)
@@ -232,23 +359,60 @@ def _robust(score: np.ndarray, points: int) -> np.ndarray:
     return np.minimum(1.0, limit / np.maximum(score, 1e-9))
 
 
-def fit(samples: list[Sample], current: ThermalModel) -> FitResult:
-    """Learn a model from the history.
+def fit(
+    samples: list[Sample], current: ThermalModel, archive: list[Day] | None = None
+) -> FitResult:
+    """Learn the model for the present weather.
+
+    Uses the history and the archived days with similar weather. If those
+    describe the last days worse than the history alone does, the house has
+    changed and they are left out.
+    """
+    if not samples:
+        return FitResult(current, False, 0)
+    rows = to_rows(samples)
+    now = float(rows[-SLOTS_PER_DAY:, 2].mean())
+    today = samples[-1].slot // SLOTS_PER_DAY
+    first = samples[0].slot // SLOTS_PER_DAY
+    old = [d for d in archive or [] if d.number < first]
+    days = choose_days(old, now, today)
+    recent = _fit(rows, current)
+    if not days:
+        return recent
+    both = _fit(np.concatenate([*(d.rows.astype(float) for d in days), rows]), current)
+    if not both.accepted:
+        return recent
+    if (
+        recent.accepted
+        and recent.error is not None
+        and both.error is not None
+        and both.error > WORSE * recent.error
+    ):
+        return recent
+    return replace(both, archived=len(days))
+
+
+def _fit(rows: np.ndarray, current: ThermalModel) -> FitResult:
+    """Learn a model from recorded rows.
 
     Simulates four-hour windows and adjusts the parameters until the simulated
     temperatures match the measured ones (Gauss-Newton). The defaults act as a
     weak prior that fades as data comes in. Without enough heating in the
     history, as in summer, the current model is kept.
     """
-    windows = _Windows(samples)
+    windows = _Windows(rows)
     count = len(windows.starts)
-    heated = sum(s.valve for s in samples) * DT
+    heated = float(rows[:, 3].sum()) * DT
     if count < MIN_WINDOWS or heated < MIN_HEATED_H:
         return FitResult(current, False, count)
     white, _ = _noise(windows.resolution)
     points = len(white)
     # Windows overlap, so each one counts only for its new part.
-    trust = 0.5 ** (windows.ages / HALF_LIFE_DAYS) * STRIDE / WINDOW
+    trust = np.maximum(
+        0.5 ** (windows.ages / HALF_LIFE_DAYS),
+        alike(windows.day_out, windows.now_out, windows.ages),
+    )
+    trust *= STRIDE / WINDOW
     prior = ThermalModel()
     centre = _pack(prior)
 
@@ -304,5 +468,8 @@ def fit(samples: list[Sample], current: ThermalModel) -> FitResult:
     model = _unpack(best, best_delay)
     three_hours = 3 * 60 // SLOT_MIN // POINTS - 1
     recent = windows.ages <= 4
-    error = float(np.median(np.abs(windows.misses(model)[recent, three_hours])))
-    return FitResult(model, bool(np.isfinite(best).all()), count, error)
+    error = None
+    if recent.any():
+        error = float(np.median(np.abs(windows.misses(model)[recent, three_hours])))
+    profile = daily_profile(windows, model)
+    return FitResult(model, bool(np.isfinite(best).all()), count, error, 0, profile)

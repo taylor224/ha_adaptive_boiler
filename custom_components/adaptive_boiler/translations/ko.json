@@ -64,6 +64,11 @@
     }
   },
   "entity": {
+    "button": {
+      "reset_learning": {
+        "name": "학습 데이터 초기화"
+      }
+    },
     "climate": {
       "boiler": {
         "state_attributes": {

@@ -23,6 +23,7 @@ class HouseSpec:
     pipe: float = 5.0  # W/K between water and floor
     water: float = 55.0
     sun: float = 25.0  # W at noon, clear sky
+    reset: float = 0.0  # K the water cools per K of warmer weather
 
 
 LEAKY = HouseSpec("leaky", wall_c=25, wall_out=1.3, draught=1.4)
@@ -50,6 +51,22 @@ class Weather:
         return t, self.wind, sun
 
 
+class Seasons(Weather):
+    """A year like in Seoul: -2 °C in January, 26 °C in late July."""
+
+    def __init__(self, seed: int) -> None:
+        super().__init__(12.0, seed)
+
+    def step(self, hour: float, dt_h: float) -> tuple[float, float, float]:
+        year = 2 * pi * (hour / 24 - 207) / 365
+        self.mean = 12.0 + 14.0 * cos(year)
+        t, wind, _ = super().step(hour, dt_h)
+        half = 6.0 + 1.3 * cos(year + 2 * pi * 35 / 365)  # half the day length
+        day = hour % 24
+        light = cos(pi / 2 * (day - 12.5) / half) if abs(day - 12.5) < half else 0.0
+        return t, wind, light * (1 - 0.8 * self.cloud)
+
+
 class House:
     """One-minute simulation including the wall thermostat."""
 
@@ -68,9 +85,10 @@ class House:
         self.shown_as = None
         self.actuator = 0.0
         self.minute = 0
-        self.t_out = weather.mean
+        self.t_out = self.t_out_mean = weather.mean
         self.rng = random.Random(seed)
         self.airing = airing
+        self.airs_at = 10.0
         self.writes = self.moves = 0
         self.reported = self._report()
 
@@ -97,13 +115,17 @@ class House:
         s, dt = self.spec, 1 / 60
         hour = self.minute / 60
         self.t_out, wind, sun = self.weather.step(hour, dt)
+        self.t_out_mean += (self.t_out - self.t_out_mean) * dt / 24
+        water = s.water - s.reset * self.t_out_mean
         day = hour % 24
         people = 3.0 + (4.0 if 18 <= day < 19 or 7 <= day < 7.7 else 0)
         draught = s.draught * (0.6 + 0.16 * wind)
-        if self.airing and 10 <= day < 10.17:
+        if day == 0:
+            self.airs_at = self.rng.uniform(8, 21) if self.airing == "random" else 10
+        if self.airing and self.airs_at <= day < self.airs_at + 0.17:
             draught += 8
         self.actuator += (float(self.valve) - self.actuator) * dt / (4 / 60)
-        heating = self.actuator * s.pipe * max(0, s.water - self.floor)
+        heating = self.actuator * s.pipe * max(0, water - self.floor)
         up = 9.0 * (self.floor - self.air)
         to_wall = 12.0 * (self.air - self.wall)
         self.floor += dt * (heating - up - 0.4 * (self.floor - 18) + 0.5 * s.sun * sun) / s.floor_c
