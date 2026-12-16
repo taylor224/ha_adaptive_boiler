@@ -65,6 +65,34 @@ Home Assistant 2026.11 부터는 Marketplace 에서 설치할 수 있습니다. 
 
 난방을 끌 때는 이 통합의 온도조절기에서 꺼야 합니다. 벽 패널이나 스위치에서 끄면 통합이 다시 켭니다.
 
+## 시하스 HCM-300
+
+sihas-canary 통합은 HCM-300 의 현재온도를 0.5도 단위로 전달합니다. 기기는 Modbus 4번 레지스터에 현재온도를 0.1도 단위(10배 값)로 가지고 있고, Home Assistant 에 포함된 Modbus 통합으로 읽을 수 있습니다. 펌웨어 03.35 에서 확인했습니다.
+
+`configuration.yaml` 에 아래 내용을 추가하고 Home Assistant 를 다시 시작합니다. `host` 에는 기기의 IP 주소를 넣습니다. 생성된 센서는 이 통합의 "실내 온도 센서"로 지정합니다.
+
+```yaml
+modbus:
+  - name: sihas_hcm
+    type: udp
+    host: 192.168.0.10
+    port: 502
+    sensors:
+      - name: "HCM 현재온도"
+        unique_id: sihas_hcm_temperature
+        address: 4
+        input_type: holding
+        data_type: int16
+        scale: 0.1
+        precision: 1
+        unit_of_measurement: "°C"
+        device_class: temperature
+        state_class: measurement
+        scan_interval: 10
+```
+
+시뮬레이션에서는 이 센서를 지정하면 평균 편차가 0.28도에서 0.25도로 줄었습니다. 날씨 3종과 0.5도 변환 방식 2종(반올림, 버림)의 평균입니다.
+
 ## 동작 방식
 
 5분마다 실내 온도, 외부 온도, 밸브가 열린 시간을 기록하고 최근 21일을 보관합니다. 첫 학습은 기록이 14시간 이상 쌓이고 밸브가 합계 3시간 이상 열린 뒤에 시작하며, 그 뒤로는 6시간마다 다시 학습합니다. 그전에는 일반적인 바닥 난방을 가정한 기본값으로 제어합니다. 여름처럼 난방 기록이 부족하면 마지막으로 학습한 값을 유지합니다.

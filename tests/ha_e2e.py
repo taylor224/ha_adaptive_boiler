@@ -199,10 +199,10 @@ async def switch_boiler():
     print("switch boiler ok")
 
 
-async def coarse_display(mode, escalate, indoor=False):
+async def coarse_display(mode, escalate, indoor=False, seed=5, same=None):
     """The thermostat decides on 0.1 °C but reports 0.5 °C steps."""
     config_dir = prepare()
-    house = House(NORMAL, Weather(0, 5))
+    house = House(NORMAL, Weather(0, seed), seed=seed)
     house.write(22.0)
     house.shown_as = (0.5, mode)
     hass = await make(config_dir, house)
@@ -220,6 +220,8 @@ async def coarse_display(mode, escalate, indoor=False):
     data = hass.config_entries.async_entries("adaptive_boiler")[0].runtime_data
     module = sys.modules["custom_components.adaptive_boiler.coordinator"]
     module.ESCALATE_SEC = 180 if escalate else 10**9
+    if same is not None:
+        module.SAME_SENSOR = same
     behind = 0
 
     def check():
