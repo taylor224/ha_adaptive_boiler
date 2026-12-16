@@ -35,8 +35,20 @@ time.time = lambda: clock
 dt_util.utcnow = lambda: datetime.fromtimestamp(clock, UTC)
 
 
-# The slots are driven by live() below, not by the wall clock.
+# The slots are driven by live() below, not by the wall clock, and so are
+# the timers.
 event_helper.async_track_utc_time_change = lambda *a, **k: lambda: None
+timers = []
+
+
+def call_later(hass, delay, action):
+    seconds = delay.total_seconds() if hasattr(delay, "total_seconds") else delay
+    timer = [clock + seconds, action]
+    timers.append(timer)
+    return lambda: timer in timers and timers.remove(timer)
+
+
+event_helper.async_call_later = call_later
 
 
 class Problems(logging.Handler):
@@ -78,6 +90,9 @@ async def live(hass, house, minutes, watch=None, indoor=None):
     temps = []
     for _ in range(minutes):
         clock += 60
+        for timer in [t for t in timers if t[0] <= clock]:
+            timers.remove(timer)
+            await timer[1](dt_util.utcnow())
         house.tick()
         if house.minute % 10 == 0:
             hass.states.async_set("sensor.outside", str(round(house.t_out, 1)))
@@ -184,10 +199,49 @@ async def switch_boiler():
     print("switch boiler ok")
 
 
+async def coarse_display(mode, escalate, indoor=False):
+    """The thermostat decides on 0.1 °C but reports 0.5 °C steps."""
+    config_dir = prepare()
+    house = House(NORMAL, Weather(0, 5))
+    house.write(22.0)
+    house.shown_as = (0.5, mode)
+    hass = await make(config_dir, house)
+    hass.data["fake_boiler"].reports = "real"
+    flows = hass.config_entries.flow
+    form = await flows.async_init("adaptive_boiler", context={"source": "user"})
+    if indoor:
+        hass.states.async_set("sensor.room", str(round(house.sensor, 1)),
+                              {"device_class": "temperature"})
+    await flows.async_configure(form["flow_id"], {
+        "name": "Living room", "boiler": BOILER, "outdoor": "sensor.outside",
+        "hysteresis": 0.5, "min_run": 15, **({"indoor": "sensor.room"} if indoor else {}),
+    })
+    await hass.async_block_till_done()
+    data = hass.config_entries.async_entries("adaptive_boiler")[0].runtime_data
+    module = sys.modules["custom_components.adaptive_boiler.coordinator"]
+    module.ESCALATE_SEC = 180 if escalate else 10**9
+    behind = 0
+
+    def check():
+        nonlocal behind
+        behind += data.engine.valve != house.valve
+
+    room = 0.0 if indoor else None
+    await live(hass, house, 2 * 1440, indoor=room)
+    behind = 0
+    temps = await live(hass, house, 4 * 1440, check, indoor=room)
+    await hass.async_stop(force=True)
+    mae = sum(abs(t - 22) for t in temps) / len(temps)
+    return mae, behind / 4, max(temps), min(temps)
+
+
 async def main():
     global clock
     problems = Problems()
     logging.getLogger().addHandler(problems)
+    mae, behind, _, _ = await coarse_display("floor", escalate=True)
+    print(f"0.5 °C display: mean deviation {mae:.2f}, valve behind {behind:.0f} min/day")
+    assert mae < 0.33 and behind < 45
     await switch_boiler()
     config_dir = prepare()
 

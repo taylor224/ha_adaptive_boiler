@@ -42,7 +42,7 @@ class FakeBoiler(ClimateEntity):
         self.load()
 
     def load(self) -> None:
-        setattr(self, f"_attr_{NATIVE}current_temperature", self.house.reported)
+        setattr(self, f"_attr_{NATIVE}current_temperature", self.house.shown)
         setattr(self, f"_attr_{NATIVE}target_temperature", self.house.setpoint)
 
     @property

@@ -63,6 +63,9 @@ class House:
         self.valve = False
         self.power = True
         self.band = 0.5
+        # What Home Assistant sees, when it is coarser than what the
+        # thermostat decides on: (step, "round" or "floor").
+        self.shown_as = None
         self.actuator = 0.0
         self.minute = 0
         self.t_out = weather.mean
@@ -74,6 +77,15 @@ class House:
     def _report(self) -> float:
         noisy = self.sensor + self.rng.gauss(0, 0.02)
         return round(round(noisy / self.resolution) * self.resolution, 3)
+
+    @property
+    def shown(self) -> float:
+        if self.shown_as is None:
+            return self.reported
+        step, mode = self.shown_as
+        units = self.reported / step
+        units = int(units + 1e-6) if mode == "floor" else round(units)
+        return round(units * step, 3)
 
     def write(self, setpoint: float) -> None:
         assert abs(setpoint / self.step_size - round(setpoint / self.step_size)) < 1e-6

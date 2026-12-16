@@ -36,6 +36,7 @@ from homeassistant.const import (
 from homeassistant.core import Event, HassJob, HomeAssistant, State, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.event import (
+    async_call_later,
     async_track_state_change_event,
     async_track_utc_time_change,
 )
@@ -66,6 +67,9 @@ _LOGGER = logging.getLogger(__name__)
 LEARN_EVERY = 6 * 60 // SLOT_MIN  # slots
 SAVE_EVERY = 60 // SLOT_MIN  # slots
 RESEND_SEC = 60  # time the boiler gets to report a new setpoint
+ESCALATE_SEC = 180  # time the valve gets to follow before the setpoint moves on
+HARD_AFTER = 2  # switchings in a row that needed a push before pushing at once
+RETRY_EVERY = 4  # then every this many switchings try without
 STALE_SEC = 3 * 3600  # an indoor sensor silent for this long is not trusted
 # With a switch there is no second thermometer to fall back to, and a coarse
 # sensor may really show the same value for hours.
@@ -128,6 +132,11 @@ class BoilerCoordinator:
         self._slot_start: float | None = None
         self._sent: tuple[float, float] | None = None  # setpoint, time
         self._room_seen = dt_util.utcnow().timestamp()
+        # While the reported valve is not as planned: plan, since, pushed at once
+        self._behind: tuple[bool, float, bool] | None = None
+        self._hard = {True: 0, False: 0}  # per direction, see HARD_AFTER
+        self._tries = {True: 0, False: 0}
+        self._cancel_recheck: Callable[[], None] | None = None
         self._learning = False
         self._stopped = False
         self._listeners: set[Callable[[], None]] = set()
@@ -162,6 +171,8 @@ class BoilerCoordinator:
         if self._stopped:
             return
         self._stopped = True
+        if self._cancel_recheck:
+            self._cancel_recheck()
         await self._async_write_setpoint()
         await self._store.async_save(self._as_dict())
 
@@ -457,7 +468,48 @@ class BoilerCoordinator:
             step=step,
             low=low,
             high=high,
+            push=self._push(valve),
         )
+
+    def _push(self, valve: bool) -> int:
+        """Return 1 when the setpoint must go one step further.
+
+        A thermostat that reports 0.5 °C steps may decide on 0.1 °C. Then a
+        setpoint 0.5 °C from the reported temperature does not always switch
+        it, and one more step does. That step is added when the reported
+        valve has not followed for ESCALATE_SEC, or at once when this was
+        needed for the last switchings in the same direction.
+        """
+        reported = self.valve_source in ("hvac_action", "sensor")
+        now = dt_util.utcnow().timestamp()
+        if self._behind is not None:
+            plan, since, at_once = self._behind
+            if not reported or plan != valve:
+                self._behind = None
+            elif self.valve == valve:
+                if not at_once:  # only these tell whether a push was needed
+                    pushed = now - since >= ESCALATE_SEC
+                    self._hard[valve] = self._hard[valve] + 1 if pushed else 0
+                self._behind = None
+        if not reported or self.valve == valve:
+            return 0
+        if self._behind is None:
+            at_once = False
+            if self._hard[valve] >= HARD_AFTER:
+                self._tries[valve] += 1
+                at_once = self._tries[valve] % RETRY_EVERY != 0
+            self._behind = (valve, now, at_once)
+            if self._cancel_recheck:
+                self._cancel_recheck()
+            self._cancel_recheck = async_call_later(
+                self.hass, ESCALATE_SEC + 1, self._async_recheck
+            )
+        _plan, since, at_once = self._behind
+        return int(at_once or now - since >= ESCALATE_SEC)
+
+    async def _async_recheck(self, _now: datetime) -> None:
+        self._cancel_recheck = None
+        await self._async_write_setpoint()
 
     async def _async_write_setpoint(self) -> None:
         """Send the setpoint if the boiler does not have it yet."""

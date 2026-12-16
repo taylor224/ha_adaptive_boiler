@@ -31,6 +31,13 @@ class Setpoint(unittest.TestCase):
         self.assertEqual(wanted_setpoint(True, 22.0, 22, None, **args), 22.5)
         self.assertEqual(wanted_setpoint(False, 22.0, 22, None, **args), 21.5)
 
+    def test_push_moves_one_more_step_and_is_kept_after(self):
+        args = {"hysteresis": 0.5, "step": 0.5, "low": 5, "high": 40}
+        self.assertEqual(wanted_setpoint(True, 22.0, 22, 22.5, push=1, **args), 23.0)
+        self.assertEqual(wanted_setpoint(False, 22.0, 22, 21.5, push=1, **args), 21.0)
+        self.assertEqual(wanted_setpoint(True, 22.0, 22, 23.0, **args), 23.0)
+        self.assertEqual(wanted_setpoint(False, 22.0, 22, 21.0, **args), 21.0)
+
     def test_keeps_a_setpoint_that_still_works(self):
         args = {"hysteresis": 0.5, "step": 0.5, "low": 5, "high": 40}
         first = wanted_setpoint(True, 21.8, 22, None, **args)

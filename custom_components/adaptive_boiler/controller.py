@@ -41,8 +41,12 @@ def wanted_setpoint(
     step: float,
     low: float,
     high: float,
+    push: int = 0,
 ) -> float:
     """Return the setpoint that puts a ±hysteresis thermostat in a valve state.
+
+    `push` moves the setpoint further by that many steps, for a thermostat
+    that did not follow: it may decide on a finer temperature than it reports.
 
     The setpoint stays as close to the measured temperature as the thermostat
     allows. If Home Assistant stops, the thermostat then ends the heating (or
@@ -53,10 +57,12 @@ def wanted_setpoint(
     eps = 1e-6
     if valve_open:
         need = max(ceil((t_ctrl + hysteresis) / step - eps), ceil(target / step - eps))
+        need += push
         value = need * step
         keep = current is not None and value - eps <= current <= value + step + eps
     else:
         need = min(floor((t_ctrl - hysteresis) / step + eps), floor(target / step + eps))
+        need -= push
         value = need * step
         keep = current is not None and value - step - eps <= current <= value + eps
     if keep:
