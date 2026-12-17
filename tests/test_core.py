@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+from datetime import datetime, time
 from math import isclose
 import unittest
+from zoneinfo import ZoneInfo
 
+import numpy as np
 from house import LEAKY, NORMAL, TIGHT, House, Weather
 from sim import START, Engine, run_learned, run_plain, thermostat_valve, wanted_setpoint
 
-from adaptive_boiler.model import Day, Sample, ThermalModel, choose_days, fit
+from adaptive_boiler.controller import LONG_HORIZON
+from adaptive_boiler.model import DT, Day, Sample, ThermalModel, choose_days, fit
+from adaptive_boiler.night import Night
 
 
 class Setpoint(unittest.TestCase):
@@ -107,6 +112,54 @@ class Archive(unittest.TestCase):
         self.assertTrue(all(d.number >= 200 for d in chosen))
         chosen = choose_days(archive, now=-4.0, today=500)
         self.assertTrue(all(d.number < 200 for d in chosen))
+
+
+class Nights(unittest.TestCase):
+    def test_period(self):
+        zone = ZoneInfo("Asia/Seoul")
+        for start, end, inside, outside in (
+            (0, 8, (0, 7), (8, 23)), (23, 7, (23, 0, 6), (7, 22))
+        ):
+            night = Night(time(start), time(end), 1.0)
+            for hour in inside:
+                now = datetime(2026, 12, 17, hour, 0, tzinfo=zone)
+                self.assertTrue(night.covers(now))
+                ends = night.ends_after(now)
+                self.assertEqual(ends.hour, end)
+                self.assertTrue(0 < (ends - now).total_seconds() <= 8 * 3600)
+            for hour in outside:
+                now = datetime(2026, 12, 17, hour, 59, tzinfo=zone)
+                self.assertFalse(night.covers(now))
+
+    def test_plans_ahead_of_the_morning(self):
+        """Knowing the rise, the room is warmer when the night ends."""
+        model = ThermalModel(gain=3.2, mass=2.0, lag=2.4, mass_lag=2.2, delay=0)
+
+        def goal(hour):
+            return 25.0 if hour % 24 < 8 else 26.0
+
+        def simulate(ahead):
+            engine = Engine(min_run=2, model=model)
+            room, walls, heat, valve = 26.0, 26.0, model.steady_duty(26, 2), False
+            temps = []
+            for slot in range(4 * 288):
+                hour = slot * DT
+                room += DT * model.rate(room, 2.0, heat, walls)
+                walls += model.mass_k * (room - walls)
+                heat += model.heat_k * (valve - heat)
+                now = goal(hour + DT)
+                later = [goal(hour + DT * (i + 1.5)) for i in range(LONG_HORIZON)]
+                target = np.maximum(later, now) if ahead else now
+                valve = engine.step(START + slot * 300, room, 2.0, float(valve), target)
+                temps.append(room)
+            return np.array(temps[288:]).reshape(3, 288).mean(axis=0)
+
+        seen, blind = simulate(True), simulate(False)
+        eight, midnight = 8 * 12, 23 * 12 + 11
+        self.assertGreater(seen[eight], blind[eight] + 0.3)
+        self.assertGreater(seen[eight + 12], 25.6)
+        self.assertGreater(seen[midnight], 25.75)  # no cooling before the night
+        self.assertLess(seen[:eight].min(), 25.2)
 
 
 class Learning(unittest.TestCase):

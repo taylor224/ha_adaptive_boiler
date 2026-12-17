@@ -61,10 +61,15 @@ class AdaptiveThermostat(BoilerEntity, ClimateEntity):
         data = self.coordinator
         self._attr_available = data.available
         setattr(self, _ATTR_CURRENT, data.room_temperature)
-        setattr(self, _ATTR_TARGET, data.target)
+        setattr(self, _ATTR_TARGET, data.target_now)
         self._attr_preset_mode = data.preset
         self._attr_hvac_mode = HVACMode.HEAT if data.is_on else HVACMode.OFF
         self._attr_extra_state_attributes = {"valve_source": data.valve_source}
+        if data.night:
+            self._attr_extra_state_attributes |= {
+                "night": data.is_night,
+                "day_target": data.target,
+            }
         if not data.is_on:
             self._attr_hvac_action = HVACAction.OFF
         else:

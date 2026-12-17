@@ -22,11 +22,15 @@ from .const import (
     CONF_HYSTERESIS,
     CONF_INDOOR,
     CONF_MIN_RUN,
+    CONF_NIGHT_DROP,
+    CONF_NIGHT_END,
+    CONF_NIGHT_START,
     CONF_OUTDOOR,
     CONF_STEP,
     CONF_VALVE,
     DEFAULT_HYSTERESIS,
     DEFAULT_MIN_RUN,
+    DEFAULT_NIGHT_DROP,
     DOMAIN,
     SWITCH_DOMAINS,
 )
@@ -74,6 +78,11 @@ OPTIONS = vol.Schema(
             )
         ),
         vol.Required(CONF_MIN_RUN, default=DEFAULT_MIN_RUN): _number(5, 60, 5, "min"),
+        vol.Optional(CONF_NIGHT_START): selector.TimeSelector(),
+        vol.Optional(CONF_NIGHT_END): selector.TimeSelector(),
+        vol.Required(CONF_NIGHT_DROP, default=DEFAULT_NIGHT_DROP): _number(
+            0.5, 5, 0.5, "°C"
+        ),
     }
 )
 SETUP = vol.Schema({vol.Required(CONF_NAME): selector.TextSelector()}).extend(
@@ -95,6 +104,11 @@ async def _validate(
         raise SchemaFlowError("own_entity")
     if boiler.split(".")[0] in SWITCH_DOMAINS and not user_input.get(CONF_INDOOR):
         raise SchemaFlowError("indoor_required")
+    start, end = user_input.get(CONF_NIGHT_START), user_input.get(CONF_NIGHT_END)
+    if bool(start) != bool(end):
+        raise SchemaFlowError("night_incomplete")
+    if start and start == end:
+        raise SchemaFlowError("night_empty")
     editing = flow.config_entry if isinstance(flow, SchemaOptionsFlowHandler) else None
     for entry in hass.config_entries.async_entries(DOMAIN):
         if entry is not editing and entry.options.get(CONF_BOILER) == boiler:

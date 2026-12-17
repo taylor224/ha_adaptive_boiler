@@ -30,11 +30,11 @@ from .model import DT, SLOTS_PER_DAY
 def _forecast(data: BoilerCoordinator) -> float | None:
     if data.t_out is None or data.target is None or not data.is_on:
         return None
-    return data.engine.forecast(data.t_out, data.target)
+    return data.engine.forecast(data.t_out, data.targets)
 
 
 def _deviation(data: BoilerCoordinator) -> float | None:
-    values = data.deviations
+    values = [v for v in data.deviations if v is not None]
     return sum(values) / len(values) if values else None
 
 
@@ -46,7 +46,7 @@ def _open_share(data: BoilerCoordinator) -> float | None:
 def _needed_share(data: BoilerCoordinator) -> float | None:
     if data.t_out is None or data.target is None:
         return None
-    return 100 * data.engine.needed_duty(data.target, data.t_out)
+    return 100 * float(data.engine.needed_duty(data.target_now, data.t_out))
 
 
 def _floor_lag(data: BoilerCoordinator) -> float:

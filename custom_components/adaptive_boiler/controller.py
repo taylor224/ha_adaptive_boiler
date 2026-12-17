@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from itertools import pairwise
+from itertools import pairwise, product
 from math import ceil, exp, floor
 
 import numpy as np
@@ -25,8 +25,19 @@ from .model import (
 )
 
 HORIZON = 72  # slots the planner looks ahead (6 h)
+LONG_HORIZON = 120  # slots when the target changes: warming up takes long (10 h)
 WAIT = (*range(13), 15, 18, 24, 30, 36)  # slots until the next movement
 RUN = (*range(1, 13), 15, 18, 24, 30, 36, 48)  # slots until the one after
+# Before a rise also plans that hold the room with a short run, pause, and then
+# warm it up with a long one: slots to wait, of the run, the pause and the run.
+TWICE = tuple(
+    product(
+        (0, 3, 6, 12, 18, 24, 36),
+        (3, 6, 9, 12, 18),
+        (6, 12, 18, 24, 36),
+        (6, 12, 18, 24, 36, 48),
+    )
+)
 SWITCH_COST = 0.01  # °C²h per valve movement
 MAX_DRIFT = 2.0  # °C/h
 MAX_MISS = 0.15  # °C per slot that may count as drift
@@ -110,11 +121,12 @@ class Engine:
         t_in: float,
         t_out: float,
         valve_share: float,
-        target: float | None,
+        target: float | np.ndarray | None,
     ) -> bool:
         """Process one finished slot and return the valve state for the next.
 
-        Without a target the engine only watches, and follows the valve.
+        Without a target the engine only watches, and follows the valve. The
+        target is one temperature, or one for each slot to look ahead.
         """
         slot = int(now // SLOT_SEC)
         last = self.history[-1].slot if self.history else None
@@ -144,7 +156,7 @@ class Engine:
         if self.t_est is None or last is None or sample.slot - last > MAX_FILL:
             self.t_est = self.walls = sample.t_in
             self.drift = 0.0
-            self.heat = self.model.steady_duty(sample.t_in, sample.t_out)
+            self.heat = float(self.model.steady_duty(sample.t_in, sample.t_out))
             return
         for _ in range(sample.slot - last):
             self._observe(sample.t_in, sample.t_out)
@@ -188,17 +200,18 @@ class Engine:
     def _simulate(self, valves: np.ndarray, t_out: float) -> np.ndarray:
         """Return future temperatures for valve plans of shape (plan, slot)."""
         m = self.model
+        horizon = valves.shape[1]
         # Movements already made that have not reached the floor yet.
         pending = [self._recorded_valve(m.delay - 1 - i) for i in range(m.delay)]
         plans = len(valves)
-        source = np.hstack([np.tile(pending, (plans, 1)), valves])[:, :HORIZON]
+        source = np.hstack([np.tile(pending, (plans, 1)), valves])[:, :horizon]
         t = np.full(plans, self.t_est)
         heat = np.full(plans, self.heat)
         walls = np.full(plans, self.walls)
         drift = self.drift
-        expected = self._expected(0, HORIZON)
-        out = np.empty((plans, HORIZON))
-        for i in range(HORIZON):
+        expected = self._expected(0, horizon)
+        out = np.empty((plans, horizon))
+        for i in range(horizon):
             change = DT * (m.rate(t, t_out, heat, walls) + drift + expected[i])
             drift *= DRIFT_K
             walls = walls + m.mass_k * (t - walls)
@@ -207,34 +220,43 @@ class Engine:
             out[:, i] = t
         return out
 
-    def needed_duty(self, target: float, t_out: float) -> float:
+    def needed_duty(
+        self, target: float | np.ndarray, t_out: float
+    ) -> float | np.ndarray:
         """Return the valve share that holds the target over the horizon."""
         extra = self.drift
         if self.history:
             extra += float(self._expected(0, HORIZON).mean())
         return self.model.steady_duty(target, t_out, extra)
 
-    def plan(self, target: float, t_out: float) -> None:
+    def plan(self, target: float | np.ndarray, t_out: float) -> None:
         """Pick the valve plan that keeps the room closest to the target.
 
         A plan keeps the present state for a while, then the opposite one, and
         then the share that would hold the target. Only its first slot is used;
-        the next slot plans again with a new measurement.
+        the next slot plans again with a new measurement. When the target rises
+        within the horizon, the plans in TWICE compete as well.
         """
         duty = self.needed_duty(target, t_out)
         hold = max(0, self.min_run - self.held)
         plans = [
-            (wait, run)
+            (wait, run, 0, 0)
             for wait in WAIT
             if wait >= hold
             for run in RUN
             if run >= self.min_run
         ]
-        slots = np.arange(HORIZON)
-        wait = np.array([p[0] for p in plans])[:, None]
-        end = wait + np.array([p[1] for p in plans])[:, None]
+        slots = np.arange(np.size(target) if np.ndim(target) else HORIZON)
+        if np.ptp(target) > 0:
+            shortest = np.array([hold, *[self.min_run] * 3])
+            plans += [plan for plan in TWICE if np.all(plan >= shortest)]
+        wait, *ends = np.cumsum(plans, axis=1).T[:, :, None]
         now, other = float(self.valve), float(not self.valve)
-        valves = np.where(slots < wait, now, np.where(slots < end, other, duty))
+        valves = np.select(
+            [slots < wait, slots < ends[0], slots < ends[1], slots < ends[2]],
+            [now, other, now, other],
+            duty,
+        )
         cost = DT * ((self._simulate(valves, t_out) - target) ** 2).sum(axis=1)
         # Moving right away must beat waiting by more than the wear it causes.
         cost += SWITCH_COST * (wait[:, 0] == 0)
@@ -242,13 +264,15 @@ class Engine:
             self.valve = not self.valve
             self.held = 0
 
-    def forecast(self, t_out: float, target: float, slots: int = 12) -> float | None:
+    def forecast(
+        self, t_out: float, target: float | np.ndarray, slots: int = 12
+    ) -> float | None:
         """Return the expected temperature `slots` ahead."""
         if self.t_est is None or not self.history:
             return None
-        valves = np.full(
-            (1, HORIZON), self.needed_duty(target, t_out)
-        )
+        duty = self.needed_duty(target, t_out)
+        valves = np.empty((1, slots))
+        valves[0] = duty[:slots] if np.ndim(duty) else duty
         valves[0, : self.min_run] = float(self.valve)
         return float(self._simulate(valves, t_out)[0, slots - 1])
 

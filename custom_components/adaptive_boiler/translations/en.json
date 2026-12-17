@@ -12,7 +12,10 @@
           "valve": "Valve state entity (optional)",
           "hysteresis": "Valve switching difference",
           "setpoint_step": "Setpoint step (optional)",
-          "min_run": "Minimum valve time"
+          "min_run": "Minimum valve time",
+          "night_start": "Night starts at (optional)",
+          "night_end": "Night ends at (optional)",
+          "night_drop": "Lower at night by"
         },
         "data_description": {
           "boiler": "Climate entity whose setpoint can be changed or, if there is none, the switch that turns the boiler on and off",
@@ -21,7 +24,10 @@
           "valve": "Leave empty to use the action reported by the thermostat (hvac_action). Without one, the state is derived from setpoint and current temperature, or from the switch",
           "hysteresis": "The valve opens this far below the setpoint and closes this far above it",
           "setpoint_step": "Not used with a switch. Leave empty to use the step reported by the thermostat, or 0.5 if it reports none",
-          "min_run": "Shortest time between two valve movements"
+          "min_run": "Shortest time between two valve movements",
+          "night_start": "The target is lower from this time on. Leave start and end empty to not use it",
+          "night_end": "The usual target counts again from this time on. Heating starts earlier, because the floor needs time to warm up",
+          "night_drop": "With a target of 26 °C and 1 °C here, the room is held at 25 °C at night"
         }
       }
     },
@@ -29,7 +35,9 @@
       "celsius_only": "Only works with Celsius as the Home Assistant temperature unit",
       "own_entity": "Thermostats created by this integration cannot be used",
       "already_used": "This thermostat is already used by another entry",
-      "indoor_required": "A switch needs a room temperature sensor"
+      "indoor_required": "A switch needs a room temperature sensor",
+      "night_incomplete": "Enter both the start and the end of the night",
+      "night_empty": "The night starts and ends at the same time"
     }
   },
   "options": {
@@ -43,7 +51,10 @@
           "valve": "Valve state entity (optional)",
           "hysteresis": "Valve switching difference",
           "setpoint_step": "Setpoint step (optional)",
-          "min_run": "Minimum valve time"
+          "min_run": "Minimum valve time",
+          "night_start": "Night starts at (optional)",
+          "night_end": "Night ends at (optional)",
+          "night_drop": "Lower at night by"
         },
         "data_description": {
           "boiler": "Climate entity whose setpoint can be changed or, if there is none, the switch that turns the boiler on and off",
@@ -52,7 +63,10 @@
           "valve": "Leave empty to use the action reported by the thermostat (hvac_action). Without one, the state is derived from setpoint and current temperature, or from the switch",
           "hysteresis": "The valve opens this far below the setpoint and closes this far above it",
           "setpoint_step": "Not used with a switch. Leave empty to use the step reported by the thermostat, or 0.5 if it reports none",
-          "min_run": "Shortest time between two valve movements"
+          "min_run": "Shortest time between two valve movements",
+          "night_start": "The target is lower from this time on. Leave start and end empty to not use it",
+          "night_end": "The usual target counts again from this time on. Heating starts earlier, because the floor needs time to warm up",
+          "night_drop": "With a target of 26 °C and 1 °C here, the room is held at 25 °C at night"
         }
       }
     },
@@ -60,7 +74,9 @@
       "celsius_only": "Only works with Celsius as the Home Assistant temperature unit",
       "own_entity": "Thermostats created by this integration cannot be used",
       "already_used": "This thermostat is already used by another entry",
-      "indoor_required": "A switch needs a room temperature sensor"
+      "indoor_required": "A switch needs a room temperature sensor",
+      "night_incomplete": "Enter both the start and the end of the night",
+      "night_empty": "The night starts and ends at the same time"
     }
   },
   "entity": {

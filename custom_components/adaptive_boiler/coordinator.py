@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Callable
-from datetime import datetime
+from collections.abc import Callable, Mapping
+from datetime import datetime, timedelta
 import logging
 from typing import Any
+
+import numpy as np
 
 from homeassistant.components.climate import (
     ATTR_CURRENT_TEMPERATURE,
@@ -48,19 +50,30 @@ from .const import (
     CONF_HYSTERESIS,
     CONF_INDOOR,
     CONF_MIN_RUN,
+    CONF_NIGHT_DROP,
+    CONF_NIGHT_END,
+    CONF_NIGHT_START,
     CONF_OUTDOOR,
     CONF_STEP,
     CONF_VALVE,
     DEFAULT_HYSTERESIS,
     DEFAULT_MIN_RUN,
+    DEFAULT_NIGHT_DROP,
     DEFAULT_STEP,
     DEFAULT_TARGET,
     DOMAIN,
     PRESET_SMART,
     SWITCH_DOMAINS,
 )
-from .controller import SAFETY_BAND, Engine, thermostat_valve, wanted_setpoint
+from .controller import (
+    LONG_HORIZON,
+    SAFETY_BAND,
+    Engine,
+    thermostat_valve,
+    wanted_setpoint,
+)
 from .model import SLOT_MIN, SLOT_SEC, SLOTS_PER_DAY, Day, Sample, ThermalModel, fit
+from .night import Night
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -78,6 +91,7 @@ BLIND_SEC = 15 * 60  # time without any temperature before the switch goes on
 REPORTED_ACTIONS = {HVACAction.HEATING.value, HVACAction.IDLE.value}
 OFFSET_K = SLOT_MIN / (24 * 60)  # sensor offset follows over about a day
 OFFSET_MISS = 0.5  # °C of difference that counts at most
+TURN_HOURS = 3  # time around a target change in which the room is on its way
 
 type BoilerConfigEntry = ConfigEntry[BoilerCoordinator]
 
@@ -89,6 +103,15 @@ def _number(value: Any) -> float | None:
     except (TypeError, ValueError):
         return None
     return number if -100 < number < 200 else None
+
+
+def _night(options: Mapping[str, Any]) -> Night | None:
+    """Return the night set in the options, if any."""
+    start = dt_util.parse_time(options.get(CONF_NIGHT_START) or "")
+    end = dt_util.parse_time(options.get(CONF_NIGHT_END) or "")
+    if start is None or end is None:
+        return None
+    return Night(start, end, float(options.get(CONF_NIGHT_DROP, DEFAULT_NIGHT_DROP)))
 
 
 class BoilerCoordinator:
@@ -113,7 +136,10 @@ class BoilerCoordinator:
         min_run = float(options.get(CONF_MIN_RUN, DEFAULT_MIN_RUN))
         self.engine = Engine(min_run=max(1, round(min_run / SLOT_MIN)))
 
-        self.target: float | None = None
+        self.target: float | None = None  # the usual one, outside the night
+        self.night = _night(options)
+        # Set by hand during a night: target, time until which it counts.
+        self._tonight: tuple[float, float] | None = None
         self.preset = PRESET_SMART
         # Only for switches and for thermostats without an "off" mode.
         self.switched_off = False
@@ -126,7 +152,8 @@ class BoilerCoordinator:
         # that has also reported "idle" says something about the valve.
         self._actions: set[str] = set()
         self.last_learned: datetime | None = None
-        self.deviations: deque[float] = deque(maxlen=SLOTS_PER_DAY)
+        # None while the room is on its way between day and night target.
+        self.deviations: deque[float | None] = deque(maxlen=SLOTS_PER_DAY)
 
         self._open_sec = 0.0
         self._since: float | None = None  # last time the valve was accounted for
@@ -228,6 +255,8 @@ class BoilerCoordinator:
         history = engine.history
         return {
             "target": self.target,
+            "night": repr(self.night),
+            "tonight": self._tonight,
             "preset": self.preset,
             "switched_off": self.switched_off,
             "offset": round(self.offset, 3) if self.offset_known else None,
@@ -251,6 +280,8 @@ class BoilerCoordinator:
     def _restore(self, data: dict[str, Any]) -> None:
         engine = self.engine
         self.target = data["target"]
+        if data.get("tonight") and data["night"] == repr(self.night):  # 1.5.0
+            self._tonight = tuple(data["tonight"])
         self.preset = data["preset"]
         self.switched_off = data["switched_off"]
         if data["offset"] is not None and data["indoor"] == self.indoor:
@@ -297,11 +328,59 @@ class BoilerCoordinator:
         boiler = self._state(self.boiler)
         return not self.switched_off and not (boiler and boiler.state == STATE_OFF)
 
+    @property
+    def is_night(self) -> bool:
+        """Return whether the lower night target counts now."""
+        now = dt_util.as_local(dt_util.utcnow())
+        return self.night is not None and self.night.covers(now)
+
+    def _target_at(self, moment: datetime) -> float:
+        if self.night is None:
+            return self.target
+        if self._tonight and moment.timestamp() < self._tonight[1]:
+            return self._tonight[0]
+        if self.night.covers(dt_util.as_local(moment)):
+            return self.target - self.night.drop
+        return self.target
+
+    @property
+    def target_now(self) -> float | None:
+        """Return the temperature to hold at this time of the day."""
+        return None if self.target is None else self._target_at(dt_util.utcnow())
+
+    @property
+    def targets(self) -> float | np.ndarray:
+        """Return what the planner aims at: one value or one for every slot.
+
+        It knows a rise ahead, to warm up in time, but not a drop: nobody
+        wants the room to cool down before the night begins.
+        """
+        if self.night is None:
+            return self.target
+        now = dt_util.utcnow()
+        slots = [timedelta(minutes=SLOT_MIN * (i + 0.5)) for i in range(LONG_HORIZON)]
+        ahead = np.array([self._target_at(now + slot) for slot in slots])
+        return np.maximum(ahead, self._target_at(now))
+
+    def _on_the_way(self, room: float) -> bool:
+        """Return whether the room is moving between day and night target."""
+        now, target = dt_util.utcnow(), self.target_now
+        around = [target]
+        for hours in range(1, TURN_HOURS + 1):
+            gap = timedelta(hours=hours)
+            around.append(self._target_at(now - gap))
+            around.append(max(target, self._target_at(now + gap)))
+        return min(around) < max(around) and min(around) <= room <= max(around)
+
     async def async_set_target(self, target: float) -> None:
-        """Change the temperature to hold."""
-        self.target = target
+        """Change the temperature to hold; at night only for this night."""
+        if self.is_night and self.target is not None:
+            end = self.night.ends_after(dt_util.as_local(dt_util.utcnow()))
+            self._tonight = (target, end.timestamp())
+        else:
+            self.target = target
         if self._smart and self.engine.t_est is not None and self.t_out is not None:
-            self.engine.plan(target, self.t_out)
+            self.engine.plan(self.targets, self.t_out)
         await self._async_settings_changed()
 
     async def async_set_preset(self, preset: str) -> None:
@@ -452,10 +531,11 @@ class BoilerCoordinator:
         share = min(1.0, opened / max(1.0, self._since - start))
         engine = self.engine
         engine.step(
-            now.timestamp(), room, self.t_out, share, self.target if self._smart else None
+            now.timestamp(), room, self.t_out, share, self.targets if self._smart else None
         )
         if self.is_on:
-            self.deviations.append(round(abs(room - self.target), 2))
+            miss = round(abs(room - self.target_now), 2)
+            self.deviations.append(None if self._on_the_way(room) else miss)
         await self._async_write_setpoint()
 
         slot = int(now.timestamp() // SLOT_SEC)
@@ -500,17 +580,14 @@ class BoilerCoordinator:
         high = _number(attributes.get(ATTR_MAX_TEMP)) or 35.0
         if self.switched_off:
             return low
-        goal = self.target + self.offset  # as the boiler thermostat sees it
+        # Nobody would end the night for a thermostat left on its own.
+        goal = self.target if self._stopped else self.target_now
+        goal += self.offset  # as the boiler thermostat sees it
         measured = self.boiler_temperature
         ready = self.engine.t_est is not None and measured is not None
         if not self._smart or self._stopped or not ready:
             return round(min(high, max(low, round(goal / step) * step)), 2)
-        valve = self.engine.valve
-        # Catches a frozen indoor sensor or a badly wrong model.
-        if measured > goal + SAFETY_BAND:
-            valve = False
-        elif measured < goal - SAFETY_BAND:
-            valve = True
+        valve = self._planned_valve(measured - self.offset)
         return wanted_setpoint(
             valve,
             measured,
@@ -522,6 +599,18 @@ class BoilerCoordinator:
             high=high,
             push=self._push(valve),
         )
+
+    def _planned_valve(self, room: float) -> bool:
+        """Return the valve state to have now.
+
+        Far from the target the plan does not count. That catches a frozen
+        indoor sensor or a badly wrong model.
+        """
+        if room > np.max(self.targets) + SAFETY_BAND:
+            return False
+        if room < self.target_now - SAFETY_BAND:
+            return True
+        return self.engine.valve
 
     def _push(self, valve: bool) -> int:
         """Return 1 when the setpoint must go one step further.
@@ -598,10 +687,8 @@ class BoilerCoordinator:
             # Better warm up to the boiler's own limit than freeze.
             return is_on or now - self._room_seen >= BLIND_SEC
         if not self._smart or self.engine.t_est is None:
-            return thermostat_valve(room, self.target, self.hysteresis, is_on)
-        if abs(room - self.target) > SAFETY_BAND:
-            return room < self.target
-        return self.engine.valve
+            return thermostat_valve(room, self.target_now, self.hysteresis, is_on)
+        return self._planned_valve(room)
 
     async def _async_write_switch(self, boiler: State | None) -> None:
         """Turn the boiler switch on or off if it is not yet."""

@@ -76,10 +76,10 @@ class ThermalModel:
             + self.bias
         )
 
-    def steady_duty(self, target: float, t_out: float, extra: float = 0.0) -> float:
-        """Return the share of time the valve must be open to hold target."""
+    def steady_duty(self, target, t_out: float, extra: float = 0.0):
+        """Return the valve share that holds the target (also for arrays)."""
         need = -(self.loss * (t_out - target) + self.bias + extra)
-        return min(1.0, max(0.0, need / self.gain))
+        return np.clip(need / self.gain, 0.0, 1.0)
 
     @property
     def heat_k(self) -> float:

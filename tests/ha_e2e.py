@@ -33,6 +33,7 @@ START = 1_790_000_100 // 300 * 300.0
 clock = START
 time.time = lambda: clock
 dt_util.utcnow = lambda: datetime.fromtimestamp(clock, UTC)
+dt_util.now = lambda: dt_util.as_local(dt_util.utcnow())
 
 
 # The slots are driven by live() below, not by the wall clock, and so are
@@ -117,6 +118,94 @@ async def call(hass, service, **data):
     await hass.async_block_till_done()
 
 
+async def until(hass, house, hour, indoor=None):
+    """Live on until a local hour of the day."""
+    while dt_util.now().hour != hour or dt_util.now().minute:
+        await live(hass, house, 1, indoor=indoor)
+
+
+async def by_hour(hass, house, days, indoor=None):
+    """Return the mean room temperature at each local hour of the day."""
+    temps = {}
+    for _ in range(days * 24):
+        hour = dt_util.now().hour
+        temps.setdefault(hour, []).extend(await live(hass, house, 60, indoor=indoor))
+    return {hour: sum(t) / len(t) for hour, t in temps.items()}
+
+
+async def set_options(hass, entry, **answers):
+    """Go through the options dialog; return its errors."""
+    options = hass.config_entries.options
+    form = await options.async_init(entry.entry_id)
+    done = await options.async_configure(form["flow_id"], answers)
+    await hass.async_block_till_done()
+    return done.get("errors")
+
+
+async def night(hass, house, entry):
+    """A lower target from midnight to eight."""
+    base = {"boiler": BOILER, "outdoor": "sensor.outside", "hysteresis": 0.5, "min_run": 15}
+    hours = {"night_start": "00:00:00", "night_end": "08:00:00"}
+    errors = await set_options(hass, entry, **base, night_start="00:00:00")
+    assert errors == {"base": "night_incomplete"}, errors
+    errors = await set_options(hass, entry, **base, night_start="01:00:00", night_end="01:00:00")
+    assert errors == {"base": "night_empty"}, errors
+    assert not await set_options(hass, entry, **base, **hours, night_drop=1)
+
+    def shown():
+        attributes = hass.states.get(ADAPTIVE).attributes
+        return attributes["temperature"], attributes["night"], attributes["day_target"]
+
+    await until(hass, house, 12)
+    assert shown() == (22, False, 22), shown()
+    await live(hass, house, 1440)
+    mean = await by_hour(hass, house, 4)
+    print("night 00-08, 1 °C less:", " ".join(f"{h:02d}h {mean[h]:.1f}" for h in sorted(mean)))
+    assert mean[23] > 21.7 and min(mean[h] for h in range(8)) < 21.35
+    evening = sum(mean[h] for h in range(17, 24)) / 7  # after the sun
+    assert mean[9] > 21.6 and abs(evening - 22) < 0.25, evening
+    values = entry.runtime_data.deviations
+    assert None in values and sum(v is not None for v in values) > 144
+    deviation = float(hass.states.get("sensor.living_room_average_deviation_24_hours").state)
+    print(f"deviation shown with a night: {deviation:.2f}")
+    assert deviation < 0.4
+
+    # A change at night counts until the morning, also after a reload.
+    await until(hass, house, 0)
+    await live(hass, house, 5)
+    assert shown() == (21, True, 22), shown()
+    expected = hass.states.get("sensor.living_room_expected_temperature_in_1_hour").state
+    assert 20.5 < float(expected) < 22.5, expected
+    await call(hass, "set_temperature", temperature=21.5)
+    assert shown() == (21.5, True, 22), shown()
+    await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert shown() == (21.5, True, 22), shown()
+    await until(hass, house, 7)
+    assert shown() == (21.5, True, 22), shown()
+    await until(hass, house, 8)
+    assert shown() == (22, False, 22), shown()
+    await call(hass, "set_temperature", temperature=22.5)
+    assert shown() == (22.5, False, 22.5), shown()
+    await call(hass, "set_temperature", temperature=22)
+
+    # The plain mode just sends the target; unloading returns the usual one.
+    await call(hass, "set_preset_mode", preset_mode="basic")
+    assert house.setpoint == 22.0
+    await until(hass, house, 0)
+    await live(hass, house, 5)
+    assert shown() == (21, True, 22) and house.setpoint == 21.0, (shown(), house.setpoint)
+    await hass.config_entries.async_unload(entry.entry_id)
+    assert house.setpoint == 22.0, house.setpoint
+    await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    await call(hass, "set_preset_mode", preset_mode="smart")
+    assert not await set_options(hass, entry, **base)
+    assert "night" not in hass.states.get(ADAPTIVE).attributes
+    await live(hass, house, 1440)
+    print("night ok")
+
+
 def prepare():
     config_dir = Path(tempfile.mkdtemp())
     shutil.copytree(REPO / "custom_components", config_dir / "custom_components")
@@ -158,6 +247,20 @@ async def switch_boiler():
     temps = await live(hass, house, 1440, indoor=0.0)
     assert 20.5 < min(temps[300:]) and max(temps[300:]) < 24.5
     await call(hass, "set_preset_mode", preset_mode="smart")
+
+    # A lower target at night works for a switch, too.
+    base = {"boiler": switch, "outdoor": "sensor.outside", "indoor": sensor,
+            "valve": VALVE, "hysteresis": 0.5, "min_run": 15}
+    assert not await set_options(
+        hass, entry, **base, night_start="22:00:00", night_end="06:00:00", night_drop=2
+    )
+    await live(hass, house, 1440, indoor=0.0)
+    mean = await by_hour(hass, house, 2, indoor=0.0)
+    print("switch, night 22-06, 2 °C less:", " ".join(f"{h:02d}h {mean[h]:.1f}" for h in sorted(mean)))
+    assert mean[21] > 21.6 and min(mean[h] for h in range(6)) < 20.9
+    assert not await set_options(hass, entry, **base)
+    data = entry.runtime_data
+    await live(hass, house, 1440, indoor=0.0)
 
     # Off means off, also when Home Assistant stops.
     await call(hass, "turn_off")
@@ -363,6 +466,7 @@ async def main():
     assert data.engine.model == model and len(data.engine.history) == samples
     assert data.target == 22
     print("options and reload ok")
+    await night(hass, house, entry)
 
     # A room sensor that reads 1.5 °C less than the thermostat, then freezes.
     hass.states.async_set("sensor.room", str(round(house.sensor - 1.5, 1)),
