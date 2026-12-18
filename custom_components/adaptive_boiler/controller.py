@@ -17,11 +17,13 @@ from .model import (
     MAX_FILL,
     SLOT_SEC,
     SLOTS_PER_DAY,
+    WEEK_HOURS,
     Day,
     FitResult,
     Sample,
     ThermalModel,
     fit,
+    week_hour,
 )
 
 HORIZON = 72  # slots the planner looks ahead (6 h)
@@ -105,7 +107,8 @@ class Engine:
     history: list[Sample] = field(default_factory=list)
     archive: list[Day] = field(default_factory=list)  # heated days, oldest first
     t_est: float | None = None  # filtered room temperature
-    profile: tuple[float, ...] = FLAT  # °C/h expected at each hour of the day
+    profile: tuple[float, ...] = FLAT  # °C/h expected at each hour of the week
+    shift: int = 0  # slots the local clock is ahead of UTC
     drift: float = 0.0  # °C/h that neither model nor profile explain right now
     heat: float = 0.0  # floor heat, 0..1
     walls: float = 0.0  # wall temperature
@@ -186,10 +189,18 @@ class Engine:
         self.drift = max(-MAX_DRIFT, min(MAX_DRIFT, drift))
 
     def _expected(self, start: int, count: int) -> np.ndarray:
-        """Return the daily profile for slots counted from the newest one."""
+        """Return the weekly profile for slots counted from the newest one."""
         slots = self.history[-1].slot + start + np.arange(count) + 0.5
-        hours = slots % SLOTS_PER_DAY * DT - 0.5  # values belong to mid-hour
-        return np.interp(hours % 24, np.arange(25), [*self.profile, self.profile[0]])
+        hours = week_hour(slots, self.shift) - 0.5  # values belong to mid-hour
+        values = [*self.profile, self.profile[0]]
+        return np.interp(hours % WEEK_HOURS, np.arange(WEEK_HOURS + 1), values)
+
+    def pattern(self) -> list[float]:
+        """Return the profile of the present local day, hour by hour."""
+        if not self.history:
+            return [0.0] * 24
+        day = int(week_hour(self.history[-1].slot + 1, self.shift)) // 24 * 24
+        return [round(v, 2) for v in self.profile[day : day + 24]]
 
     def _resolution(self) -> float:
         """Return the smallest temperature change seen in the last day."""
@@ -299,12 +310,12 @@ class Engine:
 
     def forget(self) -> None:
         """Drop everything learned and recorded; the valve plan stays."""
-        fresh = Engine(min_run=self.min_run, valve=self.valve)
+        fresh = Engine(min_run=self.min_run, valve=self.valve, shift=self.shift)
         self.__dict__.update(fresh.__dict__)
 
     def learn(self) -> FitResult:
         """Fit the model (slow; run in an executor)."""
-        return fit(list(self.history), self.model, list(self.archive))
+        return fit(list(self.history), self.model, list(self.archive), self.shift)
 
     def apply_fit(self, result: FitResult) -> None:
         """Adopt a learning result and replay the last day with it."""

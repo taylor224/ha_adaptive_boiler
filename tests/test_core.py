@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime, time
 from math import isclose
 import unittest
+from unittest import mock
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -12,7 +13,18 @@ from house import LEAKY, NORMAL, TIGHT, House, Weather
 from sim import START, Engine, run_learned, run_plain, thermostat_valve, wanted_setpoint
 
 from adaptive_boiler.controller import LONG_HORIZON
-from adaptive_boiler.model import DT, Day, Sample, ThermalModel, choose_days, fit
+from adaptive_boiler import model as M
+from adaptive_boiler.model import (
+    DT,
+    FLAT,
+    Day,
+    Sample,
+    ThermalModel,
+    as_week,
+    choose_days,
+    fit,
+    week_hour,
+)
 from adaptive_boiler.night import Night
 
 
@@ -160,6 +172,97 @@ class Nights(unittest.TestCase):
         self.assertGreater(seen[eight + 12], 25.6)
         self.assertGreater(seen[midnight], 25.75)  # no cooling before the night
         self.assertLess(seen[:eight].min(), 25.2)
+
+
+SEOUL = ZoneInfo("Asia/Seoul")
+SHIFT = 9 * 12  # slots Seoul is ahead of UTC
+MONDAY = int(datetime(2026, 11, 2, tzinfo=SEOUL).timestamp()) // 300
+SATURDAY, WEDNESDAY = 5 * 24, 2 * 24
+
+
+def recorded(days, extra, first=0):
+    """Return samples of a room that follows a model, plus `extra(day, hour)` °C/h."""
+    model = ThermalModel(gain=3.2, mass=2.0, lag=2.4, mass_lag=2.2, delay=0)
+    room = walls = 22.0
+    heat, valve, samples = model.steady_duty(22, 2), False, []
+    for slot in range(first * 288, (first + days) * 288):
+        hour = slot % 288 * DT
+        room += DT * (model.rate(room, 2.0, heat, walls) + extra(slot // 288, hour))
+        walls += model.mass_k * (room - walls)
+        heat += model.heat_k * (valve - heat)
+        valve = thermostat_valve(room, 22.0, 0.3, valve)
+        samples.append(Sample(MONDAY + slot, round(room, 2), 2.0, float(valve)))
+    return samples
+
+
+class Weeks(unittest.TestCase):
+    def test_hour_of_the_local_week(self):
+        self.assertEqual(week_hour(0, 0), 3 * 24)  # 1 January 1970 was a Thursday
+        self.assertEqual(week_hour(MONDAY, SHIFT), 0)
+        night = datetime(2026, 12, 19, 0, 30, tzinfo=SEOUL).timestamp() / 300
+        self.assertEqual(week_hour(night, SHIFT), SATURDAY + 0.5)
+        self.assertEqual(week_hour(night, 0), SATURDAY - 9 + 0.5)  # still Friday in UTC
+
+    def test_profile_of_the_utc_day_becomes_one_of_the_local_week(self):
+        old = tuple(float(h) for h in range(24))
+        new = as_week(old, SHIFT)
+        self.assertEqual(len(new), 7 * 24)
+        for start in (0, SATURDAY):
+            self.assertEqual(new[start + 9], old[0])  # 09:00 in Seoul is 00:00 UTC
+            self.assertEqual(new[start], old[15])
+        self.assertEqual(as_week(old, 66)[0], 18.5)  # India is 5 h 30 min ahead
+        self.assertEqual(as_week(new, SHIFT), new)
+        self.assertEqual(as_week((), SHIFT), FLAT)
+
+    def test_weekend_is_learned_apart(self):
+        """People at home at the weekend warm the room from 10 to 16 h."""
+
+        def people(day, hour):
+            return 0.4 if day % 7 >= 5 and 10 <= hour < 16 else 0.0
+
+        samples = recorded(28, people)
+        profile = fit(samples, ThermalModel(), None, SHIFT).profile
+        noon = [profile[day * 24 + 12] for day in range(7)]
+        self.assertGreater(min(noon[5:]), 0.2)
+        self.assertLess(max(abs(v) for v in noon[:5]), 0.08)
+        self.assertLess(abs(profile[SATURDAY + 3]), 0.08)
+        with mock.patch.object(M, "WEEKEND_PRIOR", 1e9):
+            alike = fit(samples, ThermalModel(), None, SHIFT).profile
+        self.assertEqual(alike[:24], alike[SATURDAY : SATURDAY + 24])
+        self.assertLess(alike[SATURDAY + 12], 0.1)
+
+    def test_single_weekday_is_not_learned_apart(self):
+        """One day a week is too little to tell a habit from a single event."""
+
+        def people(day, hour):
+            return 0.4 if day % 7 == 2 and 13 <= hour < 17 else 0.0
+
+        profile = fit(recorded(28, people), ThermalModel(), None, SHIFT).profile
+        self.assertEqual(profile[WEDNESDAY : WEDNESDAY + 24], profile[:24])
+        self.assertLess(abs(profile[WEDNESDAY + 15] - profile[SATURDAY + 15]), 0.08)
+
+    def test_first_weekend_follows_the_days_before(self):
+        """Without a weekend on record, Saturday counts as the days so far."""
+
+        def sun(day, hour):
+            return 0.4 if 10 <= hour < 16 else 0.0
+
+        profile = fit(recorded(5, sun), ThermalModel(), None, SHIFT).profile
+        self.assertGreater(profile[SATURDAY + 12], 0.1)
+        self.assertEqual(profile[SATURDAY : SATURDAY + 24], profile[6 * 24 :])
+
+    def test_planner_reads_the_present_weekday(self):
+        profile = [0.0] * (7 * 24)
+        profile[SATURDAY + 12] = 1.0
+        engine = Engine(profile=tuple(profile), shift=SHIFT)
+        for day, expected in ((5, 1.0), (4, 0.0), (6, 0.0)):
+            slot = MONDAY + day * 288 + 12 * 12 + 5  # 12:25 to 12:30
+            engine.history = [Sample(slot, 22.0, 2.0, 0.0)]
+            # Half an hour later the next value counts as much, so nearly all of it.
+            self.assertAlmostEqual(float(engine._expected(0, 1)[0]), expected, delta=0.05)
+            self.assertEqual(engine.pattern()[12], expected)
+        engine.shift = 0  # in UTC it is 03:30
+        self.assertEqual(float(engine._expected(0, 1)[0]), 0.0)
 
 
 class Learning(unittest.TestCase):

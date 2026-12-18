@@ -17,6 +17,7 @@ reacts to the valve.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass, replace
 from math import exp, log
 
@@ -49,10 +50,14 @@ ALIKE_HALF_LIFE = 2 * 365.0  # days; houses change over the years
 ALIKE_DAYS = 40  # archived days used for one fit
 WORSE = 1.15  # error ratio on recent days that rules the archive out
 
-# What sun and habits add to the model at each hour of the (UTC) day.
+# What sun and habits add to the model at each hour of the local week.
 PROFILE_PRIOR = 2.0  # days without any pattern that the data has to outweigh
 PROFILE_LIMIT = 1.5  # °C/h
-FLAT = (0.0,) * 24
+WEEK_HOURS = 7 * 24
+WEEKEND = (5, 6)  # Saturday and Sunday; Monday is 0
+WEEKEND_PRIOR = 2.0  # the same for what sets working days and the weekend apart
+WEEKEND_HALF_LIFE_DAYS = 28.0  # a weekend comes round only once a week
+FLAT = (0.0,) * WEEK_HOURS
 
 
 @dataclass(frozen=True)
@@ -302,16 +307,46 @@ class _Windows:
         return np.column_stack(out)
 
 
-def daily_profile(windows: _Windows, model: ThermalModel) -> tuple[float, ...]:
-    """Return the typical rate the model misses at each hour of the day.
+def week_hour(slots: np.ndarray | float, shift: int) -> np.ndarray | float:
+    """Return the hour of the local week of UTC slots; Monday 00:00 is 0.
+
+    `shift` is the number of slots the local clock is ahead of UTC.
+    """
+    hour = 60 // SLOT_MIN
+    return ((slots + shift) / hour + 3 * 24) % WEEK_HOURS  # 1 January 1970: Thursday
+
+
+def as_week(profile: Sequence[float], shift: int) -> tuple[float, ...]:
+    """Return a stored profile as one of the local week.
+
+    Before 1.6.0 it had one value for each hour of the UTC day.
+    """
+    if len(profile) == WEEK_HOURS:
+        return tuple(profile)
+    if len(profile) != 24:
+        return FLAT
+    hours = (np.arange(WEEK_HOURS) - shift * DT) % 24
+    return tuple(np.interp(hours, np.arange(25), [*profile, profile[0]]).round(4).tolist())
+
+
+def week_profile(
+    windows: _Windows, model: ThermalModel, shift: int = 0
+) -> tuple[float, ...]:
+    """Return the typical rate the model misses at each hour of the local week.
 
     Counts the same days as the fit does: the recent ones and those with
     similar weather, so the sun of the present season. Medians keep single
     events such as airing or a broken sensor out.
+
+    What all days share is learned from the last days, as it changes with
+    the weather. How working days and the weekend differ from that is learned
+    from a longer time, as a weekend comes round only once a week. Single
+    weekdays are not told apart: one day a week is too little to tell a habit
+    from a single event, and the room was kept less steady with it.
     """
     hour = 60 // SLOT_MIN
     newest = windows.newest
-    hours, misses, trusts = [], [], []
+    hours, misses, ages, outs = [], [], [], []
     for seg in windows.segments:
         if len(seg) <= WARMUP + hour:
             continue
@@ -322,29 +357,40 @@ def daily_profile(windows: _Windows, model: ThermalModel) -> tuple[float, ...]:
         start = np.arange(WARMUP, len(seg) - hour)
         miss = t_in[start + hour] - t_in[start]
         miss = miss - (summed[start + hour] - summed[start]) / hour
-        age = (newest - seg[start, 0]) / SLOTS_PER_DAY
-        trust = np.maximum(
-            0.5 ** (age / HALF_LIFE_DAYS),
-            alike(windows.out_of(seg[start, 0]), windows.now_out, age),
-        )
-        hours.append((seg[start, 0].astype(int) + hour // 2) % SLOTS_PER_DAY // hour)
+        hours.append(week_hour(seg[start, 0] + hour // 2, shift).astype(int))
         misses.append(miss)
-        trusts.append(trust)
+        ages.append((newest - seg[start, 0]) / SLOTS_PER_DAY)
+        outs.append(windows.out_of(seg[start, 0]))
     if not hours:
         return FLAT
-    hours, misses, trusts = map(np.concatenate, (hours, misses, trusts))
-    profile = []
-    for h in range(24):
-        here = hours == h
-        miss, trust = misses[here], trusts[here]
+    hours, misses, ages, outs = map(np.concatenate, (hours, misses, ages, outs))
+    like = alike(outs, windows.now_out, ages)
+    quick = np.maximum(0.5 ** (ages / HALF_LIFE_DAYS), like)
+    slow = np.maximum(0.5 ** (ages / WEEKEND_HALF_LIFE_DAYS), like)
+
+    def towards(base: float, here: np.ndarray, trust: np.ndarray, prior: float) -> float:
+        """Move from `base` to the typical miss of some samples, as far as they count."""
+        miss, trust = misses[here], trust[here]
         weight = trust.sum()
         if not weight:
-            profile.append(0.0)
-            continue
+            return base
         order = np.argsort(miss)
         middle = np.searchsorted(np.cumsum(trust[order]), weight / 2)
         typical = float(np.clip(miss[order][middle], -PROFILE_LIMIT, PROFILE_LIMIT))
-        profile.append(round(typical * weight / (weight + PROFILE_PRIOR * hour), 4))
+        return base + (typical - base) * weight / (weight + prior * hour)
+
+    weekend, of_day = np.isin(hours // 24, WEEKEND), hours % 24
+    profile = [0.0] * WEEK_HOURS
+    for h in range(24):
+        now = of_day == h
+        every = towards(0.0, now, quick, PROFILE_PRIOR)
+        usual = towards(0.0, now, slow, 0.0)  # of all days, over the longer time
+        for off in (False, True):
+            apart = towards(usual, now & (weekend == off), slow, WEEKEND_PRIOR) - usual
+            value = round(min(PROFILE_LIMIT, max(-PROFILE_LIMIT, every + apart)), 4)
+            for day in range(7):
+                if (day in WEEKEND) == off:
+                    profile[day * 24 + h] = value
     return tuple(profile)
 
 
@@ -360,9 +406,15 @@ def _robust(score: np.ndarray, points: int) -> np.ndarray:
 
 
 def fit(
-    samples: list[Sample], current: ThermalModel, archive: list[Day] | None = None
+    samples: list[Sample],
+    current: ThermalModel,
+    archive: list[Day] | None = None,
+    shift: int = 0,
 ) -> FitResult:
     """Learn the model for the present weather.
+
+    `shift` is the number of slots the local clock is ahead of UTC; the week
+    of the profile follows the local clock.
 
     Uses the history and the archived days with similar weather. If those
     describe the last days worse than the history alone does, the house has
@@ -376,10 +428,11 @@ def fit(
     first = samples[0].slot // SLOTS_PER_DAY
     old = [d for d in archive or [] if d.number < first]
     days = choose_days(old, now, today)
-    recent = _fit(rows, current)
+    recent = _fit(rows, current, shift)
     if not days:
         return recent
-    both = _fit(np.concatenate([*(d.rows.astype(float) for d in days), rows]), current)
+    rows = np.concatenate([*(d.rows.astype(float) for d in days), rows])
+    both = _fit(rows, current, shift)
     if not both.accepted:
         return recent
     if (
@@ -392,7 +445,7 @@ def fit(
     return replace(both, archived=len(days))
 
 
-def _fit(rows: np.ndarray, current: ThermalModel) -> FitResult:
+def _fit(rows: np.ndarray, current: ThermalModel, shift: int) -> FitResult:
     """Learn a model from recorded rows.
 
     Simulates four-hour windows and adjusts the parameters until the simulated
@@ -471,5 +524,5 @@ def _fit(rows: np.ndarray, current: ThermalModel) -> FitResult:
     error = None
     if recent.any():
         error = float(np.median(np.abs(windows.misses(model)[recent, three_hours])))
-    profile = daily_profile(windows, model)
+    profile = week_profile(windows, model, shift)
     return FitResult(model, bool(np.isfinite(best).all()), count, error, 0, profile)

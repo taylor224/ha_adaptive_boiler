@@ -71,7 +71,7 @@ class House:
     """One-minute simulation including the wall thermostat."""
 
     def __init__(self, spec: HouseSpec, weather: Weather, *, start=21.0,
-                 resolution=0.1, step=0.5, seed=1, airing=True) -> None:
+                 resolution=0.1, step=0.5, seed=1, airing=True, people=None) -> None:
         self.spec, self.weather = spec, weather
         self.air, self.floor, self.wall = start, start + 3, start - 3
         self.sensor = start
@@ -88,6 +88,7 @@ class House:
         self.t_out = self.t_out_mean = weather.mean
         self.rng = random.Random(seed)
         self.airing = airing
+        self.people = people  # W for (day since the start, hour of the day)
         self.airs_at = 10.0
         self.writes = self.moves = 0
         self.reported = self._report()
@@ -118,7 +119,10 @@ class House:
         self.t_out_mean += (self.t_out - self.t_out_mean) * dt / 24
         water = s.water - s.reset * self.t_out_mean
         day = hour % 24
-        people = 3.0 + (4.0 if 18 <= day < 19 or 7 <= day < 7.7 else 0)
+        if self.people:
+            people = self.people(int(hour // 24), day)
+        else:
+            people = 3.0 + (4.0 if 18 <= day < 19 or 7 <= day < 7.7 else 0)
         draught = s.draught * (0.6 + 0.16 * wind)
         if day == 0:
             self.airs_at = self.rng.uniform(8, 21) if self.airing == "random" else 10

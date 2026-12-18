@@ -119,6 +119,7 @@ SENSORS = (
             "archived_days": len(data.engine.archive),
             "similar_days_used": data.engine.archived,
             "drift": round(data.engine.drift, 2),
+            "pattern_today": data.engine.pattern(),
             **{k: round(v, 3) for k, v in data.engine.model.as_dict().items()},
         },
     ),
@@ -138,6 +139,7 @@ class BoilerSensor(BoilerEntity, SensorEntity):
     """One value of the coordinator."""
 
     entity_description: BoilerSensorDescription
+    _unrecorded_attributes = frozenset({"pattern_today"})
 
     def __init__(
         self, coordinator: BoilerCoordinator, description: BoilerSensorDescription

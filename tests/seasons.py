@@ -39,7 +39,7 @@ def run(args) -> dict:
     spec, seed, variant, days = args
     archive, profile = VARIANTS[variant]
     M.ALIKE_WEIGHT = 0.5 if archive else 0.0
-    M.PROFILE_PRIOR = 2.0 if profile else 1e9
+    M.PROFILE_PRIOR, M.WEEKEND_PRIOR = (2.0, 2.0) if profile else (1e9, 1e9)
     house = House(spec, Seasons(seed), seed=seed, start=22.0, airing="random")
     engine, valve, opened = Engine(), False, 0
     errors: dict[tuple[int, str], list[float]] = {}

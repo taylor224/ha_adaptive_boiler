@@ -72,7 +72,16 @@ from .controller import (
     thermostat_valve,
     wanted_setpoint,
 )
-from .model import SLOT_MIN, SLOT_SEC, SLOTS_PER_DAY, Day, Sample, ThermalModel, fit
+from .model import (
+    SLOT_MIN,
+    SLOT_SEC,
+    SLOTS_PER_DAY,
+    Day,
+    Sample,
+    ThermalModel,
+    as_week,
+    fit,
+)
 from .night import Night
 
 _LOGGER = logging.getLogger(__name__)
@@ -105,6 +114,12 @@ def _number(value: Any) -> float | None:
     return number if -100 < number < 200 else None
 
 
+def _shift() -> int:
+    """Return the number of slots the local clock is ahead of UTC."""
+    offset = dt_util.as_local(dt_util.utcnow()).utcoffset()
+    return int(offset.total_seconds()) // SLOT_SEC if offset else 0
+
+
 def _night(options: Mapping[str, Any]) -> Night | None:
     """Return the night set in the options, if any."""
     start = dt_util.parse_time(options.get(CONF_NIGHT_START) or "")
@@ -134,7 +149,7 @@ class BoilerCoordinator:
         self.hysteresis = float(options.get(CONF_HYSTERESIS, DEFAULT_HYSTERESIS))
         self.forced_step = _number(options.get(CONF_STEP))
         min_run = float(options.get(CONF_MIN_RUN, DEFAULT_MIN_RUN))
-        self.engine = Engine(min_run=max(1, round(min_run / SLOT_MIN)))
+        self.engine = Engine(min_run=max(1, round(min_run / SLOT_MIN)), shift=_shift())
 
         self.target: float | None = None  # the usual one, outside the night
         self.night = _night(options)
@@ -295,7 +310,7 @@ class BoilerCoordinator:
         engine.model = ThermalModel(**data["model"])
         engine.fits, engine.error = data["fits"], data["error"]
         engine.archived = data.get("archived", 0)  # both added in 1.4.0
-        engine.profile = tuple(data.get("profile", engine.profile))
+        engine.profile = as_week(data.get("profile", ()), engine.shift)  # a week: 1.6.0
         columns = (data["slot"], data["t_in"], data["t_out"], data["open"])
         engine.history = [Sample(*row) for row in zip(*columns, strict=True)]
         engine.replay()
@@ -530,6 +545,7 @@ class BoilerCoordinator:
 
         share = min(1.0, opened / max(1.0, self._since - start))
         engine = self.engine
+        engine.shift = _shift()  # daylight saving time moves it
         engine.step(
             now.timestamp(), room, self.t_out, share, self.targets if self._smart else None
         )
@@ -553,7 +569,7 @@ class BoilerCoordinator:
         engine, resets = self.engine, self._resets
         try:
             result = await self.hass.async_add_executor_job(
-                fit, list(engine.history), engine.model, list(engine.archive)
+                fit, list(engine.history), engine.model, list(engine.archive), engine.shift
             )
         finally:
             self._learning = False
